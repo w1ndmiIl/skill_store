@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import time
+from skillhub.domain.imports import SKILL_IMPORT_AI_COLLECTION_MAX_ITEMS
 from skillhub.infrastructure.filesystem import (
     atomic_copy_file, atomic_write_json, get_tree_sha256,
     is_path_reparse_point, load_json_file, safe_real_child_path,
@@ -164,6 +165,11 @@ class ImportCommitApiMixin:
                 except OSError:
                     pass  # The upstream archive already preserves the replaced asset.
         shutil.rmtree(pending, ignore_errors=True)
+        # Large collections deliberately skip per-member AI calls in preview.
+        if (manifest["kind"] == "collection"
+                and manifest.get("collection_count", 0) > SKILL_IMPORT_AI_COLLECTION_MAX_ITEMS
+                and manifest.get("display_translation_requested")):
+            self._queue_import_descriptions(names)
         return {"ok": True, "filename": names[0], "filenames": names, "kind": manifest["kind"],
                 "findings": manifest.get("findings", []), "ai_used": bool(manifest.get("ai_used")),
                 "skipped_duplicates": duplicates, "collection_id": collection["id"] if collection else "",

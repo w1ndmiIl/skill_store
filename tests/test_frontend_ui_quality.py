@@ -101,6 +101,14 @@ class FrontendUiQualityTests(unittest.TestCase):
         ).read_text(encoding="utf-8"))
         self.assertIn(".global-target-option.unavailable", CSS)
 
+    def test_apple_ui_tokens_search_clear_and_settings_nav_state(self):
+        self.assertIn('id="btn-clear-search"', HTML)
+        self.assertIn('id="search-kbd"', HTML)
+        self.assertIn("backdrop-filter:saturate(", CSS)
+        self.assertIn(".settings-section-nav button.active", CSS)
+        self.assertIn("clearSkillSearch", JS)
+        self.assertIn("setActiveSettingsNav", JS)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -483,6 +483,7 @@ class AgentRemoteApiMixin:
                 },
                 source="runtime",
             )
+            self._queue_import_descriptions([manifest["install_name"]])
             return {
                 "ok": True,
                 "install_name": manifest["install_name"],

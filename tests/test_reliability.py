@@ -168,10 +168,16 @@ class ReliabilityTests(unittest.TestCase):
             first.clear_editor_draft('demo');self.assertIsNone(first.load_editor_draft('demo')['draft'])
     def test_sync_result_persists_a_bounded_text_diff(self):
         from skillhub.presentation.api.workspace_state import WorkspaceStateApiMixin
-        backup=self.root/'backup';backup.mkdir();(backup/'old').write_text('before\n')
+        import hashlib
+        token='a'*32
         project=self.root/'project';project.mkdir();(project/'demo.md').write_text('after\n')
+        backup=project/'.agent'/'.skill-hub'/'backups'/token;backup.mkdir(parents=True);(backup/'old').write_text('before\n')
+        change={'path':'demo.md','action':'modify','backup':'old','before_hash':hashlib.md5((backup/'old').read_bytes()).hexdigest(),'after_hash':hashlib.md5((project/'demo.md').read_bytes()).hexdigest()}
+        (backup/'transaction.json').write_text(json.dumps({'id':token,'changes':[change]}))
         with mock.patch('skillhub.presentation.api.workspace_state.USER_DATA_DIR',str(self.root)):
             api=WorkspaceStateApiMixin()
-            api._remember_sync_result(str(project),{'summary':{'modify':1},'changes':[{'path':'demo.md','action':'modify'}]}, {'id':'x','created_at':'now','changes':[{'path':'demo.md','backup':'old'}]},str(backup))
-            report=WorkspaceStateApiMixin().get_last_sync_result()['report']
-            self.assertIn('-before',report['changes'][0]['diff']);self.assertIn('+after',report['changes'][0]['diff'])
+            api._remember_sync_result(str(project),{'summary':{'modify':1},'changes':[{'path':'demo.md','action':'modify'}]}, {'id':token,'created_at':'now','changes':[change]},str(backup))
+            report=api.get_last_sync_result()['report']
+            self.assertNotIn('diff',report['changes'][0])
+            detail=api.get_sync_change_detail(token,'demo.md')
+            self.assertIn('-before',detail['diff']);self.assertIn('+after',detail['diff'])

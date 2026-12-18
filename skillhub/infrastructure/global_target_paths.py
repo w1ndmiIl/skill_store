@@ -1,8 +1,10 @@
 """Global target paths, descriptors, and read-only publication state."""
 
+from contextlib import contextmanager
 import hashlib
 import os
 import re
+import threading
 
 from skillhub.domain.frontmatter import split_markdown_frontmatter
 from skillhub.domain.global_targets import (
@@ -15,6 +17,7 @@ from skillhub.domain.global_targets import (
 )
 from skillhub.domain.naming import normalize_agent_skill_name
 from skillhub.infrastructure.filesystem import (
+    TreeHashCache,
     get_tree_sha256,
     is_path_reparse_point,
     load_json_file,
@@ -25,6 +28,133 @@ from skillhub.infrastructure.filesystem import (
 
 class GlobalTargetPathsMixin:
     """Resolve portable client targets and report their managed state."""
+
+    @contextmanager
+    def _global_state_batch(self):
+        """Cache target availability within a single read-only collection pass."""
+        local = getattr(self, "_global_state_local", None)
+        if local is None:
+            local = self._global_state_local = threading.local()
+        previous = getattr(local, "batch", None)
+        if previous is not None:
+            yield previous
+            return
+        batch = {
+            "availability": {},
+            "target_dirs": {},
+            "target_entries": {},
+            "realpaths": {},
+        }
+        local.batch = batch
+        try:
+            yield batch
+        finally:
+            local.batch = None
+
+    def _current_global_state_batch(self):
+        local = getattr(self, "_global_state_local", None)
+        return getattr(local, "batch", None) if local is not None else None
+
+    def _batch_global_skill_target_dir(self, target_id: str) -> str:
+        batch = self._current_global_state_batch()
+        if batch is not None and target_id in batch["target_dirs"]:
+            return batch["target_dirs"][target_id]
+        target_dir = self._global_skill_target_dir(target_id)
+        if batch is not None:
+            batch["target_dirs"][target_id] = target_dir
+        return target_dir
+
+    @staticmethod
+    def _scan_dir_entry_names(directory: str):
+        if not directory or not os.path.isdir(directory):
+            return set()
+        try:
+            with os.scandir(directory) as it:
+                return {entry.name.casefold() for entry in it}
+        except OSError:
+            return None
+
+    def _batch_target_entries(self, target_id: str):
+        batch = self._current_global_state_batch()
+        if batch is None:
+            return None
+        entries_map = batch["target_entries"]
+        if target_id not in entries_map:
+            target_dir = self._batch_global_skill_target_dir(target_id)
+            entries_map[target_id] = self._scan_dir_entry_names(target_dir)
+        return entries_map[target_id]
+
+    def _batch_legacy_codex_entries(self):
+        batch = self._current_global_state_batch()
+        if batch is None:
+            return None
+        if "legacy_codex_entries" not in batch:
+            batch["legacy_codex_entries"] = self._scan_dir_entry_names(
+                self._legacy_codex_global_skills_dir()
+            )
+        return batch["legacy_codex_entries"]
+
+    def _batch_export_entries(self):
+        batch = self._current_global_state_batch()
+        if batch is None:
+            return None
+        if "export_entries" not in batch:
+            batch["export_entries"] = self._scan_dir_entry_names(
+                self._claude_desktop_export_root()
+            )
+        return batch["export_entries"]
+
+    def _batch_safe_real_child_path(self, root: str, child: str) -> str:
+        target = safe_child_path(root, child)
+        if not target:
+            return ""
+        batch = self._current_global_state_batch()
+        if (
+            batch is not None
+            and os.sep not in child
+            and "/" not in child
+            and not os.path.lexists(target)
+        ):
+            realpaths = batch["realpaths"]
+            root_key = os.path.normcase(os.path.abspath(root))
+            if root_key not in realpaths:
+                realpaths[root_key] = os.path.normcase(os.path.realpath(root))
+            return target
+        return safe_real_child_path(root, child)
+
+    def _cached_portable_name(self, skill_file: str, entry_name: str) -> str:
+        cache = getattr(self, "_portable_name_cache", None)
+        if cache is None:
+            cache = self._portable_name_cache = {}
+        lock = getattr(self, "_portable_name_lock", None)
+        if lock is None:
+            lock = self._portable_name_lock = threading.RLock()
+        try:
+            st = os.stat(skill_file)
+            signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return normalize_agent_skill_name(entry_name, entry_name)
+        with lock:
+            cached = cache.get(skill_file)
+            if cached and cached[0] == signature:
+                return cached[1]
+        try:
+            with open(skill_file, "r", encoding="utf-8") as handle:
+                source_content = handle.read()
+            source_frontmatter, _source_body = split_markdown_frontmatter(
+                source_content
+            )
+        except OSError:
+            source_frontmatter = {}
+        portable_name = normalize_agent_skill_name(
+            source_frontmatter.get("name") or entry_name,
+            entry_name,
+        )
+        with lock:
+            if len(cache) >= 5000:
+                cache.clear()
+            cache[skill_file] = (signature, portable_name)
+        return portable_name
 
     @staticmethod
     def _normalize_global_skill_targets(targets) -> list:
@@ -66,11 +196,18 @@ class GlobalTargetPathsMixin:
         Export-only targets remain available because they do not write into a
         client-owned path.
         """
+        batch = self._current_global_state_batch()
+        if batch is not None and target_id in batch["availability"]:
+            return batch["availability"][target_id]
         definition = GLOBAL_SKILL_TARGETS.get(target_id, {})
         if definition.get("kind") == "export":
-            return True
-        target_dir = self._global_skill_target_dir(target_id)
-        return bool(target_dir and os.path.isdir(target_dir))
+            available = True
+        else:
+            target_dir = self._batch_global_skill_target_dir(target_id)
+            available = bool(target_dir and os.path.isdir(target_dir))
+        if batch is not None:
+            batch["availability"][target_id] = available
+        return available
 
     def _legacy_codex_global_skills_dir(self) -> str:
         """Return the pre-3.3.2 SkillHub Codex target for safe migration."""
@@ -166,24 +303,13 @@ class GlobalTargetPathsMixin:
             skill_file = os.path.join(source, "SKILL.md")
             if os.path.isfile(skill_file):
                 entry_name = os.path.basename(source)
-                try:
-                    with open(skill_file, "r", encoding="utf-8") as handle:
-                        source_content = handle.read()
-                    source_frontmatter, _source_body = split_markdown_frontmatter(
-                        source_content
-                    )
-                except OSError:
-                    source_frontmatter = {}
-                portable_name = normalize_agent_skill_name(
-                    source_frontmatter.get("name") or entry_name,
-                    entry_name,
-                )
+                portable_name = self._cached_portable_name(skill_file, entry_name)
                 target_entry_names = {
                     target_id: portable_name
                     for target_id in FORCE_PORTABLE_NAME_TARGETS
                 }
                 target_adapter_paths = {
-                    target_id: safe_real_child_path(
+                    target_id: self._batch_safe_real_child_path(
                         self._target_standard_adapter_root(target_id),
                         target_entry_names.get(target_id, entry_name),
                     )
@@ -217,9 +343,9 @@ class GlobalTargetPathsMixin:
 
         naming_source = source if os.path.isdir(source) else entry_file
         entry_name = self._codex_global_entry_name(filename, naming_source, parent)
-        adapter = safe_real_child_path(self._codex_global_adapter_root(), entry_name)
+        adapter = self._batch_safe_real_child_path(self._codex_global_adapter_root(), entry_name)
         target_adapter_paths = {
-            target_id: safe_real_child_path(
+            target_id: self._batch_safe_real_child_path(
                 self._target_standard_adapter_root(target_id), entry_name
             )
             for target_id in GLOBAL_SKILL_TARGETS
@@ -243,11 +369,17 @@ class GlobalTargetPathsMixin:
             "target_adapter_paths": target_adapter_paths,
         }
 
+    def _get_tree_hash_cache(self) -> TreeHashCache:
+        cache = getattr(self, "_tree_hash_cache", None)
+        if cache is None:
+            cache = self._tree_hash_cache = TreeHashCache()
+        return cache
+
     def _codex_global_source_hash(self, descriptor: dict) -> str:
         source_root = descriptor.get("source_root", "")
         if not source_root or not os.path.exists(source_root):
             return ""
-        return get_tree_sha256(source_root)
+        return get_tree_sha256(source_root, self._get_tree_hash_cache())
 
     @staticmethod
     def _global_target_entry_name(descriptor: dict, target_id: str) -> str:
@@ -317,18 +449,25 @@ class GlobalTargetPathsMixin:
 
         if kind == "export":
             export_root = self._claude_desktop_export_root()
+            entry_name = self._global_target_entry_name(descriptor, target_id)
             package_path = safe_child_path(
                 export_root,
-                f'{self._global_target_entry_name(descriptor, target_id)}.zip',
+                f'{entry_name}.zip',
             )
             manifest_path = safe_child_path(
                 export_root,
-                f'{self._global_target_entry_name(descriptor, target_id)}.json',
+                f'{entry_name}.json',
             )
             if not package_path or not manifest_path:
                 state["status"] = "invalid"
                 return state
             state["target"] = package_path
+            export_entries = self._batch_export_entries()
+            if export_entries is not None:
+                if f"{entry_name}.zip".casefold() not in export_entries:
+                    return state
+            elif not os.path.isfile(package_path):
+                return state
             if not os.path.isfile(package_path):
                 return state
             manifest = load_json_file(manifest_path, {})
@@ -337,14 +476,28 @@ class GlobalTargetPathsMixin:
                 state["status"] = "outdated"
             return state
 
-        target_dir = self._global_skill_target_dir(target_id)
+        target_dir = self._batch_global_skill_target_dir(target_id)
+        entry_name = self._global_target_entry_name(descriptor, target_id)
         target = safe_child_path(
-            target_dir, self._global_target_entry_name(descriptor, target_id)
+            target_dir, entry_name
         )
         if not target:
             state["status"] = "invalid"
             return state
         state["target"] = target
+        if not available and target_id != "codex":
+            state["status"] = "unavailable"
+            return state
+        target_entries = self._batch_target_entries(target_id) if available else None
+        if target_entries is not None and entry_name.casefold() not in target_entries:
+            if target_id == "codex":
+                legacy_entries = self._batch_legacy_codex_entries()
+                if legacy_entries is not None and descriptor["entry_name"].casefold() not in legacy_entries:
+                    if not available:
+                        state["status"] = "unavailable"
+                    return state
+            else:
+                return state
         if not os.path.lexists(target):
             if target_id == "codex":
                 legacy_target = self._legacy_codex_global_target(descriptor)

@@ -235,6 +235,7 @@ description: <一句话描述这个技能的用途>
             os.mkdir(folder)
             atomic_write_text(os.path.join(folder, "SKILL.md"), content)
             self._register_library_entry(filename, source="ai-generated")
+            self._queue_import_descriptions([filename])
             return {"ok": True, "filename": filename}
         except Exception as e:
             return {"error": str(e)}

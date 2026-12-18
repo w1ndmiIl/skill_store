@@ -291,3 +291,106 @@ test('a second sync plan change never produces a success notice', async () => {
   assert.equal(h.notices.some(n => n.type === 'success'), false);
   assert.equal(h.notices[0].type, 'error');
 });
+
+test('selecting an unhydrated project waits for hydration and then loads mounted skills', async () => {
+  const project = { name: 'demo-app', path: 'D:/examples/demo-app' };
+  const fullProjects = deferred();
+  const singleProject = deferred();
+  const previews = [];
+  let gridRenders = 0;
+  let statsUpdates = 0;
+  const noopEl = () => ({
+    textContent: '', innerHTML: '', disabled: false, hidden: false,
+    style: {}, classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, removeAttribute() {},
+  });
+  const h = harness({
+    currentProjectPath: null,
+    hydratingProjectPath: null,
+    projectSelectionDirty: false,
+    projects: [{ ...project }],
+    locales: { en: new Proxy({}, { get: (_t, key) => key }) },
+    currentProjectTitle: noopEl(),
+    currentProjectDesc: noopEl(),
+    syncBtn: noopEl(),
+    undoSyncBtn: noopEl(),
+    toolbarStats: noopEl(),
+    syncBarSummary: noopEl(),
+    escapeHtml: v => String(v ?? ''),
+    renderProjectsList() {},
+    renderCategoryFilterBar() {},
+    renderSkillsGrid() { gridRenders++; },
+    updateSkillSelectionRows() {},
+    updateStatistics() { statsUpdates++; },
+    refreshIcons() {},
+    window: {
+      pywebview: {
+        api: {
+          get_projects: () => fullProjects.promise,
+          get_project: () => singleProject.promise,
+          preview_sync: async (project, selection) => {
+            previews.push({ project, selection: [...selection] });
+            return { summary: { add: 0, adopt: 0, modify: 0, delete: 0 } };
+          },
+        },
+      },
+    },
+  });
+  h.load(section('function isProjectHydrated(', 'function refreshIcons('));
+  h.load(section('async function fetchProjects(', 'function updateStatistics()'));
+  h.load(section('async function refreshPendingSyncSummary()', 'function updateWorkspaceMode()'));
+  h.load(section('function handleSelectProject(', 'function getCollectionDisplaySkill('));
+
+  const bgProjects = h.context.fetchProjects();
+  h.context.handleSelectProject(project.path);
+  h.runTimers();
+  await settle();
+  assert.equal(h.context.hydratingProjectPath, project.path);
+  assert.equal(previews.length, 0);
+
+  singleProject.resolve({
+    ...project,
+    enabled_skills: ['handoff', 'demo-server'],
+    skills_status: { handoff: 'synced', 'demo-server': 'synced' },
+    can_undo_sync: true,
+  });
+  await settle();
+  h.runTimers();
+  await settle();
+  assert.equal(h.context.hydratingProjectPath, null);
+  assert.deepEqual([...h.context.enabledSkills], ['handoff', 'demo-server']);
+  assert.ok(gridRenders >= 2);
+  assert.ok(statsUpdates >= 2);
+  assert.equal(previews.length, 1);
+  assert.deepEqual(previews[0].selection, ['handoff', 'demo-server']);
+
+  h.context.handleToggleSkill('extra', true);
+  assert.equal(h.context.projectSelectionDirty, true);
+  fullProjects.resolve([{
+    ...project,
+    enabled_skills: ['handoff', 'demo-server'],
+    skills_status: { handoff: 'synced', 'demo-server': 'synced' },
+  }]);
+  await bgProjects;
+  assert.equal(h.context.enabledSkills.has('extra'), true);
+});
+
+test('buildDisplaySkills caches unchanged inputs and invalidates on state change', () => {
+  const displayCode = section('function buildDisplaySkills()', 'function getCardFilename(');
+  const h = harness({
+    skills: [{ filename: 'alpha.md', title: 'Alpha', description: 'First', tags: ['Git'] }],
+    projects: [{ path: 'project', skills_status: { 'alpha.md': 'synced' } }],
+    currentProjectPath: null,
+    globalSkillTargetOptions: [],
+    displaySkillsByFilename: new Map(),
+    resolveCollectionDisplayMetadata: (_p, id) => ({ title: id, description: id, display_title: id, display_description: id }),
+  });
+  h.load(displayCode);
+  const first = h.context.buildDisplaySkills();
+  const second = h.context.buildDisplaySkills();
+  assert.equal(first, second);
+  assert.match(first[0]._searchText, /alpha\.md/);
+  h.context.currentLanguage = 'zh';
+  const third = h.context.buildDisplaySkills();
+  assert.notEqual(third, first);
+});

@@ -2,17 +2,21 @@
 Collection discovery, localization, registry, and member state endpoints."""
 from skillhub.infrastructure.ai_protocol import deepseek_options, ai_response_content
 from skillhub.infrastructure.json_store import file_lock
+from skillhub.presentation.api.import_descriptions import ImportDescriptionsMixin
 
 
+import copy
 import hashlib
 import json
 import os
 import re
+import threading
 import time
 
 import requests
 
 from skillhub.domain.catalog import parse_markdown_metadata
+from skillhub.domain.display_summary import apply_local_summary, has_chinese_description
 from skillhub.domain.global_targets import SKILL_LIBRARY_STATE_DIR
 from skillhub.domain.naming import normalize_skill_filename
 from skillhub.infrastructure.filesystem import (
@@ -24,7 +28,7 @@ from skillhub.infrastructure.filesystem import (
 )
 
 
-class CollectionsApiMixin:
+class CollectionsApiMixin(ImportDescriptionsMixin):
     """Manage collection boundaries without changing child semantics."""
 
     def _skill_import_paths(self) -> dict:
@@ -70,28 +74,48 @@ class CollectionsApiMixin:
             return "zh"
         return "en"
 
+    @staticmethod
+    def _path_stat_signature(path: str):
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
     def _load_display_localizations(self) -> dict:
-        state = load_json_file(
-            self._display_localizations_path(),
-            {"version": 1, "skills": {}},
-        )
+        path = self._display_localizations_path()
+        sig = self._path_stat_signature(path)
+        lock = getattr(self, "_display_localizations_lock", None)
+        if lock is None:
+            lock = self._display_localizations_lock = threading.RLock()
+        with lock:
+            cached = getattr(self, "_display_localizations_cache", None)
+            if cached and cached[0] == (path, sig):
+                return copy.deepcopy(cached[1])
+        state = load_json_file(path, {"version": 1, "skills": {}})
         if not isinstance(state, dict):
-            return {"version": 1, "skills": {}}
-        skills = state.get("skills")
-        if not isinstance(skills, dict):
+            state = {"version": 1, "skills": {}}
+        if not isinstance(state.get("skills"), dict):
             state["skills"] = {}
         state["version"] = 1
-        return state
+        with lock:
+            self._display_localizations_cache = ((path, sig), state)
+        return copy.deepcopy(state)
 
     def _persist_display_localizations(self, entries: dict) -> None:
         if not entries:
             return
-        state = self._load_display_localizations()
-        state_skills = state.setdefault("skills", {})
-        for filename, localization in entries.items():
-            if filename and isinstance(localization, dict):
-                state_skills[filename] = localization
-        atomic_write_json(self._display_localizations_path(), state)
+        with file_lock(self.skills_dir):
+            state = self._load_display_localizations()
+            state_skills = state.setdefault("skills", {})
+            for filename, localization in entries.items():
+                if filename and isinstance(localization, dict):
+                    state_skills[filename] = localization
+            atomic_write_json(self._display_localizations_path(), state)
+            with self._display_localizations_lock:
+                self._display_localizations_cache = None
 
     def _apply_display_localization(
         self,
@@ -102,19 +126,16 @@ class CollectionsApiMixin:
             localization_state.get("skills", {})
             .get(skill.get("filename", ""), {})
         )
-        if not isinstance(record, dict):
-            return
-        if record.get("source_signature") != self._display_metadata_signature(skill):
-            return
-        translated = record.get("translations", {}).get(self.language, {})
-        if not isinstance(translated, dict):
-            return
-        title = str(translated.get("title", "")).strip()
-        description = str(translated.get("description", "")).strip()
-        if title:
-            skill["display_title"] = title
-        if description:
-            skill["display_description"] = description
+        if isinstance(record, dict) and record.get("source_signature") == self._display_metadata_signature(skill):
+            translations = record.get("translations")
+            translated = translations.get(self.language) if isinstance(translations, dict) else None
+            if isinstance(translated, dict):
+                for key in ("title", "description"):
+                    value = translated.get(key)
+                    if isinstance(value, str) and value.strip():
+                        skill["display_" + key] = value.strip()
+        if self.language == "zh":
+            apply_local_summary(skill)
 
     @staticmethod
     def _import_entry_metadata(adapted_path: str, kind: str) -> dict:
@@ -148,7 +169,8 @@ class CollectionsApiMixin:
         if len(title) + len(description) > 6000:
             return {"error": "Skill title and description are too large to translate"}
 
-        source_language = self._detect_display_metadata_language(metadata)
+        # Product names in the title must not determine the description's language.
+        source_language = "zh" if has_chinese_description(description) else "en"
         target_language = "en" if source_language == "zh" else "zh"
         target_name = "English" if target_language == "en" else "Simplified Chinese"
         system_prompt = f"""Translate AI skill metadata into {target_name}.
@@ -214,6 +236,8 @@ Return one JSON object only with string fields "title" and "description"."""
             ).strip()
             if not translated_title or not translated_description:
                 return {"error": "AI returned incomplete display metadata"}
+            if target_language == "zh" and not has_chinese_description(translated_description):
+                return {"error": "AI returned a non-Chinese display description"}
             return {
                 "ok": True,
                 "source_language": source_language,
@@ -283,9 +307,47 @@ Return one JSON object only with string fields "title" and "description"."""
         with file_lock(self.skills_dir):
             return self._load_skill_collections_locked()
 
+    def _collections_cache_signature(self, path: str, catalog_path: str):
+        bundles = []
+        if os.path.isdir(self.skills_dir):
+            try:
+                with os.scandir(self.skills_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+                for entry in entries:
+                    if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=True):
+                        continue
+                    readme_sig = self._path_stat_signature(os.path.join(entry.path, "README.md"))
+                    bundled_dir = os.path.join(entry.path, ".agent", "skills")
+                    bundled_sig = self._path_stat_signature(bundled_dir) if readme_sig else None
+                    if readme_sig is None or bundled_sig is None or not os.path.isdir(bundled_dir):
+                        continue
+                    try:
+                        with os.scandir(bundled_dir) as sub_it:
+                            children = tuple(sorted(
+                                sub.name for sub in sub_it
+                                if sub.name.lower().endswith(".md") and sub.is_file(follow_symlinks=True)
+                            ))
+                    except OSError:
+                        children = ()
+                    bundles.append((entry.name, readme_sig, bundled_sig, children))
+            except OSError:
+                pass
+        return (
+            self.skills_dir,
+            self._path_stat_signature(path),
+            self._path_stat_signature(catalog_path),
+            tuple(bundles),
+        )
+
     def _load_skill_collections_locked(self) -> dict:
         """Load collection state and recover records from older import catalogs."""
         path = self._skill_collections_path()
+        catalog_path = self._skill_import_paths().get("catalog", "")
+        sig = self._collections_cache_signature(path, catalog_path)
+        cached = getattr(self, "_skill_collections_cache", None)
+        if cached and cached[0] == sig:
+            return copy.deepcopy(cached[1])
+
         state = load_json_file(path, {"version": 1, "collections": []})
         if not isinstance(state, dict) or not isinstance(
             state.get("collections"), list
@@ -299,7 +361,7 @@ Return one JSON object only with string fields "title" and "description"."""
         }
         changed = False
         catalog = load_json_file(
-            self._skill_import_paths().get("catalog", ""),
+            catalog_path,
             {"imports": []},
         )
         for entry in catalog.get("imports", []) if isinstance(catalog, dict) else []:
@@ -374,7 +436,11 @@ Return one JSON object only with string fields "title" and "description"."""
                     for name in child_names
                 }
                 members = [item, *member_sources.keys()]
-                title = parse_markdown_metadata(readme_path).get("title") or item
+                title = (
+                    self._cached_skill_metadata(readme_path)
+                    if hasattr(self, "_cached_skill_metadata")
+                    else parse_markdown_metadata(readme_path)
+                ).get("title") or item
                 existing = by_id.get(collection_id)
                 if existing:
                     before = json.dumps(
@@ -421,7 +487,9 @@ Return one JSON object only with string fields "title" and "description"."""
 
         if changed:
             atomic_write_json(path, state)
-        return state
+            sig = self._collections_cache_signature(path, catalog_path)
+        self._skill_collections_cache = (sig, state)
+        return copy.deepcopy(state)
 
     def _resolve_virtual_skill(self, filename: str) -> dict:
         for collection in self._load_skill_collections().get("collections", []):
@@ -444,6 +512,7 @@ Return one JSON object only with string fields "title" and "description"."""
 
     def _save_skill_collections(self, state: dict) -> None:
         atomic_write_json(self._skill_collections_path(), state)
+        self._skill_collections_cache = None
 
     def _upsert_skill_collection(
         self,
@@ -584,6 +653,11 @@ Return one JSON object only with string fields "title" and "description"."""
         entries = {}
         if not os.path.isdir(self.skills_dir):
             return entries
+        tree_cache = (
+            self._get_tree_hash_cache()
+            if hasattr(self, "_get_tree_hash_cache")
+            else None
+        )
         for item in sorted(os.listdir(self.skills_dir)):
             if item.startswith("."):
                 continue
@@ -594,7 +668,7 @@ Return one JSON object only with string fields "title" and "description"."""
                 continue
             try:
                 entries[item] = {
-                    "hash": get_tree_sha256(path),
+                    "hash": get_tree_sha256(path, tree_cache),
                     "kind": "folder" if os.path.isdir(path) else "markdown",
                 }
             except OSError:

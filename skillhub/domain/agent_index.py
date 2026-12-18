@@ -105,6 +105,6 @@ def merge_agents_managed_section(existing: str, managed_section: str) -> str:
             or "当前项目已启用的开发技能" in existing
         )
     )
-    if legacy_generated or not existing.strip():
+    if (legacy_generated and "<!-- SKILLHUB_PROJECT:" not in existing) or not existing.strip():
         return managed_section.rstrip() + "\n"
     return existing.rstrip() + "\n\n" + managed_section.rstrip() + "\n"

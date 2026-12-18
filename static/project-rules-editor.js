@@ -10,6 +10,14 @@ document.body.append(rulesEditor);
 const rulesText=document.getElementById('rules-editor-text'),rulesPreview=document.getElementById('rules-editor-preview'),rulesStatus=document.getElementById('rules-editor-status'),rulesCompare=document.getElementById('rules-editor-comparison');
 const rulesSave=document.getElementById('rules-editor-save'),rulesAi=document.getElementById('rules-ai-authorize'),rulesReload=document.getElementById('rules-reload'),rulesUseAi=document.getElementById('rules-use-ai');
 function rulesDraftKey(state){return '@project-rules:'+state.project;}
+async function refreshProjectRulesState(project) {
+  // Re-read the row without restoring the saved Skill selection over pending edits.
+  await fetchProjects({projectPath: project});
+  if (currentProjectPath === project) {
+    renderSkillsGrid();
+    queuePendingSyncSummary();
+  }
+}
 function setRulesBusy(state,busy){if(state!==rulesEditorState)return;state.busy=busy;rulesSave.disabled=busy;rulesAi.disabled=busy;rulesText.disabled=busy;}
 function queueRulesDraft(){clearTimeout(rulesDraftTimer);rulesDraftTimer=setTimeout(()=>persistRulesDraft(),450);rulesStatus.textContent=uiText('未保存','Unsaved');}
 function persistRulesDraft(){
@@ -61,7 +69,7 @@ async function saveProjectRulesFromEditor(){
     if(state!==rulesEditorState)return;
     try{localStorage.removeItem(rulesDraftKey(state));}catch(_){}
     rulesStatus.textContent=clear.error?uiText('文件已保存，旧草稿未能清除','Saved; old draft could not be cleared'):uiText('已保存','Saved');
-    await fetchProjects();if(currentProjectPath===state.project)refreshCurrentProject();
+    await refreshProjectRulesState(state.project);
   }catch(e){if(state===rulesEditorState)rulesStatus.textContent=e.message;else showToast(e.message,'error');}finally{setRulesBusy(state,false);}
 }
 async function authorizeRulesAiDraft(){

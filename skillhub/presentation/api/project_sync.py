@@ -22,6 +22,7 @@ from skillhub.infrastructure.filesystem import (
     atomic_write_text,
     get_bytes_md5,
     get_file_md5,
+    FileHashCache,
     load_json_file,
     safe_real_child_path,
 )
@@ -31,7 +32,13 @@ from skillhub.infrastructure.sync_status import (
 
 
 from skillhub.infrastructure.json_store import file_lock
+from skillhub.infrastructure.sync_preview import build_sync_preview
 from skillhub.infrastructure.skill_resources import walk_skill_resources
+from skillhub.infrastructure.sync_backups import BackupReader, BackupWriter, locate_backup, migrate_legacy_backups
+from skillhub.infrastructure.skill_reference import (
+    LARGE_SKILL_FILE_COUNT, REFERENCE_MANIFEST, build_skill_reference,
+    skill_inventory,
+)
 
 
 class ProjectSyncApiMixin:
@@ -43,8 +50,15 @@ class ProjectSyncApiMixin:
 
     def _collect_desired_sync_files(
         self, project_path: str, enabled_skills: list, *, global_skills=None,
-        existing_only=False
+        existing_only=False, reference_records=None, reference_guards=None,
+        source_hash_cache=None, md5_cache=None, collect_metadata=True,
+        use_metadata_cache=False,
     ):
+        parse_meta = (
+            self._cached_skill_metadata
+            if use_metadata_cache and hasattr(self, "_cached_skill_metadata")
+            else parse_markdown_metadata
+        )
         enabled_set = set(enabled_skills or [])
         if global_skills is None:
             global_skills = self._collect_skills(include_global_state=False)
@@ -87,7 +101,7 @@ class ProjectSyncApiMixin:
                 if previous_path != relative_path:
                     desired.pop(previous_path, None)
             if source:
-                digest = get_file_md5(source)
+                digest = get_file_md5(source, md5_cache)
             else:
                 digest = get_bytes_md5((content or "").encode("utf-8"))
             desired_paths[path_key] = relative_path
@@ -116,14 +130,36 @@ class ProjectSyncApiMixin:
                 skill_path = os.path.join(source_root, "SKILL.md")
                 if not os.path.isfile(skill_path):
                     continue
-                folder_meta = parse_markdown_metadata(skill_path)
-                folder_meta["filename"] = filename
-                folder_meta["is_dir"] = True
-                folder_meta["folder_kind"] = "standard"
-                upsert_metadata(
-                    active_metadata,
-                    self._skill_metadata_for_index(folder_meta),
-                )
+                if collect_metadata:
+                    folder_meta = parse_meta(skill_path)
+                    folder_meta["filename"] = filename
+                    folder_meta["is_dir"] = True
+                    folder_meta["folder_kind"] = "standard"
+                    upsert_metadata(
+                        active_metadata,
+                        self._skill_metadata_for_index(folder_meta),
+                    )
+                if not existing_only:
+                    inventory = skill_inventory(source_root)
+                    if inventory["file_count"] > LARGE_SKILL_FILE_COUNT:
+                        content, record = build_skill_reference(source_root, inventory, source_hash_cache)
+                        if reference_records is not None:
+                            reference_records[filename] = record
+                        if reference_guards is not None:
+                            reference_guards[filename] = inventory["file_info"]
+                        base = os.path.join(".agent", "skills", filename)
+                        add_desired(os.path.join(base, "SKILL.md"), filename, content=content)
+                        add_desired(os.path.join(base, REFERENCE_MANIFEST), filename,
+                                    content=json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+                        for relative, source in inventory["files"]:
+                            # Keep invocation policies and redistribution notices local.
+                            if relative.startswith("agents/") or (
+                                "/" not in relative and relative.upper().startswith(
+                                    ("LICENSE", "COPYING", "NOTICE", "SPONSORS")
+                                )
+                            ):
+                                add_desired(os.path.join(base, relative), filename, source=source)
+                        continue
                 for root, dirs, files in walk_skill_resources(source_root):
                     for item in files:
                         source = os.path.join(root, item)
@@ -149,7 +185,7 @@ class ProjectSyncApiMixin:
                 ).items()
             }
             if os.path.isfile(readme_path):
-                folder_meta = parse_markdown_metadata(readme_path)
+                folder_meta = parse_meta(readme_path) if collect_metadata else {}
                 add_desired(
                     os.path.join(".agent", "skills", f"{filename}.md"),
                     filename,
@@ -169,23 +205,24 @@ class ProjectSyncApiMixin:
                     filename,
                     content=fallback,
                 )
-            folder_meta["filename"] = filename
-            folder_meta["is_dir"] = True
-            upsert_metadata(active_metadata, self._skill_metadata_for_index(folder_meta))
+            if collect_metadata:
+                folder_meta["filename"] = filename
+                folder_meta["is_dir"] = True
+                upsert_metadata(active_metadata, self._skill_metadata_for_index(folder_meta))
 
-            for bundled_meta in collect_folder_skill_metadata(source_root):
-                source_relative = normalize_relative_path(os.path.join(
-                    ".agent",
-                    "skills",
-                    bundled_meta.get("filename", ""),
-                )).lower()
-                virtual_id = virtual_by_source.get(source_relative)
-                if virtual_id and virtual_id not in enabled_set:
-                    continue
-                upsert_metadata(
-                    active_metadata,
-                    self._skill_metadata_for_index(bundled_meta),
-                )
+                for bundled_meta in collect_folder_skill_metadata(source_root):
+                    source_relative = normalize_relative_path(os.path.join(
+                        ".agent",
+                        "skills",
+                        bundled_meta.get("filename", ""),
+                    )).lower()
+                    virtual_id = virtual_by_source.get(source_relative)
+                    if virtual_id and virtual_id not in enabled_set:
+                        continue
+                    upsert_metadata(
+                        active_metadata,
+                        self._skill_metadata_for_index(bundled_meta),
+                    )
 
             for root, dirs, files in walk_skill_resources(source_root):
                 for item in files:
@@ -231,30 +268,30 @@ class ProjectSyncApiMixin:
                 filename,
                 source=source,
             )
-            metadata = parse_markdown_metadata(source)
-            metadata["filename"] = target_filename
-            metadata["is_dir"] = False
-            upsert_metadata(active_metadata, self._skill_metadata_for_index(metadata))
+            if collect_metadata:
+                metadata = parse_meta(source)
+                metadata["filename"] = target_filename
+                metadata["is_dir"] = False
+                upsert_metadata(active_metadata, self._skill_metadata_for_index(metadata))
 
-        agents_path = os.path.join(project_path, "AGENTS.md")
-        existing_agents = ""
-        if os.path.isfile(agents_path):
-            try:
+        if collect_metadata:
+            agents_path = os.path.join(project_path, "AGENTS.md")
+            existing_agents = ""
+            if os.path.isfile(agents_path):
+                # A failed read must never turn a project's rules into an empty document.
                 with open(agents_path, "r", encoding="utf-8") as handle:
                     existing_agents = handle.read()
-            except OSError:
-                existing_agents = ""
-        managed_section = build_agents_managed_section(active_metadata, self.language)
-        agents_content = merge_agents_managed_section(existing_agents, managed_section)
-        add_desired(
-            "AGENTS.md",
-            "__agents_index__",
-            content=agents_content,
-            merge_safe=True,
-        )
+            managed_section = build_agents_managed_section(active_metadata, self.language)
+            agents_content = merge_agents_managed_section(existing_agents, managed_section)
+            add_desired(
+                "AGENTS.md",
+                "__agents_index__",
+                content=agents_content,
+                merge_safe=True,
+            )
         return desired, active_metadata, source_collision_keys
 
-    def _build_sync_plan(self, project_path: str, enabled_skills: list) -> dict:
+    def _build_sync_plan(self, project_path: str, enabled_skills: list, *, for_preview=False) -> dict:
         registered_path = self._registered_project_path(project_path)
         if not registered_path or not os.path.isdir(registered_path):
             return {"error": "Project path is not registered or does not exist"}
@@ -269,9 +306,27 @@ class ProjectSyncApiMixin:
         # Share metadata only within this plan. Apply builds a fresh plan and
         # retains its source/target hash checks against the reviewed preview.
         global_skills = self._collect_skills(include_global_state=False)
-        desired, active_metadata, source_collision_keys = self._collect_desired_sync_files(
-            registered_path, effective_enabled, global_skills=global_skills
-        )
+        available = {skill.get("filename") for skill in global_skills}
+        for filename, reference in previous_manifest.get("references", {}).items():
+            if filename in effective_enabled and filename not in available:
+                return {"error": f"共享 Skill 来源不可用 / Shared Skill source unavailable: {filename} ({reference.get('source_root', '')})"}
+        references = {}
+        reference_guards = {}
+        source_hash_cache = None
+        if for_preview:
+            source_hash_cache = getattr(self, "_project_status_hash_cache", None)
+            if source_hash_cache is None:
+                source_hash_cache = self._project_status_hash_cache = FileHashCache()
+        try:
+            desired, active_metadata, source_collision_keys = self._collect_desired_sync_files(
+                registered_path, effective_enabled, global_skills=global_skills,
+                reference_records=references,
+                reference_guards=reference_guards, source_hash_cache=source_hash_cache,
+                md5_cache=source_hash_cache,
+                use_metadata_cache=for_preview,
+            )
+        except (OSError, ValueError) as error:
+            return {"error": str(error)}
         changes = []
         desired_keys = {
             relative_path.casefold(): relative_path
@@ -290,7 +345,7 @@ class ProjectSyncApiMixin:
                 return {"error": f"File destination is a directory: {relative_path}"}
 
             exists = os.path.isfile(target)
-            current_hash = get_file_md5(target) if exists else ""
+            current_hash = get_file_md5(target, source_hash_cache) if exists else ""
             previous = previous_by_key.get(relative_path.casefold(), ("", {}))[1]
             owner_matches = previous.get("owner") == spec["owner"]
             if not exists:
@@ -358,6 +413,8 @@ class ProjectSyncApiMixin:
                 disabled_filenames,
                 global_skills=global_skills,
                 existing_only=True,
+                md5_cache=source_hash_cache,
+                collect_metadata=False,
             )
         )
         for relative_path, spec in legacy_desired.items():
@@ -375,7 +432,7 @@ class ProjectSyncApiMixin:
             target = safe_real_child_path(registered_path, relative_path)
             if not target or not os.path.isfile(target):
                 continue
-            current_hash = get_file_md5(target)
+            current_hash = get_file_md5(target, source_hash_cache)
             matches_source = current_hash == spec["hash"]
             source_collision = path_key in legacy_collisions
             changes.append({
@@ -410,7 +467,7 @@ class ProjectSyncApiMixin:
             target = safe_real_child_path(registered_path, relative_path)
             if not target or not os.path.isfile(target):
                 continue
-            current_hash = get_file_md5(target)
+            current_hash = get_file_md5(target, source_hash_cache)
             if current_hash == previous.get("hash", ""):
                 action = "delete"
                 reason = ""
@@ -443,110 +500,34 @@ class ProjectSyncApiMixin:
             "previous_manifest": previous_manifest,
             "preserved_files": preserved_files,
             "scope_conflicts": scope_conflicts,
+            "references": references,
+            "reference_guards": reference_guards,
+            "sync_mode": "auto",
             "changes": changes,
         }
 
     def _public_sync_preview(self, plan: dict) -> dict:
-        if plan.get("error"):
-            return {"error": plan["error"]}
-        summary = {
-            "add": 0,
-            "adopt": 0,
-            "modify": 0,
-            "delete": 0,
-            "preserve": 0,
-            "unchanged": 0,
-            "conflict": 0,
-        }
-        changes = []
-        skill_owners = {action: set() for action in summary if action != "conflict"}
-        removal_counts = {}
-        for item in plan["changes"]:
-            summary[item["action"]] += 1
-            owner = item.get("owner", "")
-            if owner and owner != "__agents_index__":
-                skill_owners[item["action"]].add(owner)
-                if item["action"] == "delete":
-                    removal_counts[owner] = removal_counts.get(owner, 0) + 1
-            if item["conflict"]:
-                summary["conflict"] += 1
-            changes.append({
-                "path": item["path"],
-                "action": item["action"],
-                "owner": item["owner"],
-                "conflict": item["conflict"],
-                "reason": item["reason"],
-                "reason_code": item.get("reason_code", ""),
-                "requires_bundle_authorization": item[
-                    "requires_bundle_authorization"
-                ],
-            })
-        scope_conflicts = list(plan.get("scope_conflicts", []))
-        summary["conflict"] += len(scope_conflicts)
-        token_payload = {
-            "enabled_skills": plan["enabled_skills"],
-            "scope_conflicts": scope_conflicts,
-            "changes": [
-                {
-                    "path": item["path"],
-                    "action": item["action"],
-                    "before_hash": item["before_hash"],
-                    "after_hash": item["after_hash"],
-                    "conflict": item["conflict"],
-                    "requires_bundle_authorization": item[
-                        "requires_bundle_authorization"
-                    ],
-                }
-                for item in plan["changes"]
-            ],
-        }
-        plan_token = get_bytes_md5(
-            json.dumps(token_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        )
-        restricted_bundle_files = [
-            item["path"]
-            for item in plan["changes"]
-            if item["requires_bundle_authorization"]
-            and item["action"] in ("add", "modify")
-        ]
-        return {
-            "ok": True,
-            "summary": summary,
-            "skill_summary": {action: len(owners) for action, owners in skill_owners.items()},
-            "removed_skills": [
-                {"filename": owner, "file_count": count}
-                for owner, count in sorted(removal_counts.items())
-            ],
-            "changes": changes,
-            "enabled_skills": list(plan["enabled_skills"]),
-            "synced_count": len(plan["active_metadata"]),
-            "scope_conflict_count": len(scope_conflicts),
-            "scope_conflicts": scope_conflicts,
-            "has_conflicts": summary["conflict"] > 0,
-            "has_restricted_bundle_files": bool(restricted_bundle_files),
-            "restricted_bundle_files": restricted_bundle_files,
-            "plan_token": plan_token,
-        }
+        return build_sync_preview(plan)
 
     def preview_sync(self, project_path, enabled_skills):
         """Return a read-only synchronization plan."""
-        return self._public_sync_preview(self._build_sync_plan(project_path, enabled_skills))
+        return self._public_sync_preview(self._build_sync_plan(project_path, enabled_skills, for_preview=True))
 
     def _rollback_applied_changes(self, project_path: str, backup_root: str, changes: list):
-        for change in reversed(changes):
-            target = safe_real_child_path(project_path, change["path"])
-            if not target:
-                continue
-            backup_name = change.get("backup")
-            backup = os.path.join(backup_root, backup_name) if backup_name else ""
-            try:
-                if change["action"] == "add":
-                    if os.path.isfile(target):
-                        os.remove(target)
-                elif backup and os.path.isfile(backup):
-                    atomic_copy_file(backup, target)
-            except OSError:
-                continue
+        with BackupReader(backup_root) as reader:
+            for change in reversed(changes):
+                target = safe_real_child_path(project_path, change["path"])
+                if not target:
+                    continue
+                backup_name = change.get("backup")
+                try:
+                    if change["action"] == "add":
+                        if os.path.isfile(target):
+                            os.remove(target)
+                    elif reader.has(backup_name):
+                        reader.restore(backup_name, target, change.get("before_hash", ""))
+                except OSError:
+                    continue
 
     def _write_sync_target(self, target: str, spec: dict):
         if spec.get("source"):
@@ -611,10 +592,12 @@ class ProjectSyncApiMixin:
             return {"error": "Unsafe synchronization state directory"}
         transaction_id = uuid.uuid4().hex
         backup_root = os.path.join(state_paths["backups"], transaction_id)
-        os.makedirs(os.path.join(backup_root, "files"), exist_ok=True)
         applied = []
+        backup_writer = None
 
         try:
+            migrate_legacy_backups(state_paths)
+            backup_writer = BackupWriter(backup_root)
             for index, item in enumerate(actionable):
                 target = safe_real_child_path(project_path, item["path"])
                 if not target:
@@ -629,7 +612,7 @@ class ProjectSyncApiMixin:
                     backup_name = normalize_relative_path(
                         os.path.join("files", f"{index:04d}.bak")
                     )
-                    atomic_copy_file(target, os.path.join(backup_root, backup_name))
+                    backup_writer.save(target, backup_name, item["before_hash"])
                     change["backup"] = backup_name
 
                 applied.append(change)
@@ -637,6 +620,11 @@ class ProjectSyncApiMixin:
                     os.remove(target)
                 else:
                     self._write_sync_target(target, item["spec"])
+            backup_writer.close()
+
+            for owner, reference in plan.get("references", {}).items():
+                if skill_inventory(reference["source_root"])["file_info"] != plan["reference_guards"][owner]:
+                    raise OSError("Shared Skill source changed during synchronization; preview again")
 
             preserved_manifest = {}
             desired_keys = {
@@ -664,6 +652,8 @@ class ProjectSyncApiMixin:
                 "version": 1,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "enabled_skills": list(enabled_skills or []),
+                "sync_mode": plan.get("sync_mode", "auto"),
+                "references": plan.get("references", {}),
                 "files": {
                     relative_path: {
                         "hash": spec["hash"],
@@ -688,6 +678,8 @@ class ProjectSyncApiMixin:
                 {"id": transaction_id, "created_at": transaction["created_at"]},
             )
         except Exception as exc:
+            if backup_writer:
+                backup_writer.close()
             self._rollback_applied_changes(project_path, backup_root, applied)
             if plan["previous_manifest"]:
                 atomic_write_json(state_paths["manifest"], plan["previous_manifest"])
@@ -726,9 +718,7 @@ class ProjectSyncApiMixin:
         if not re.fullmatch(r"[0-9a-f]{32}", transaction_id):
             return {"error": "No synchronization is available to undo"}
 
-        backup_root = safe_real_child_path(
-            state_paths["backups"], transaction_id
-        )
+        backup_root = locate_backup(state_paths, transaction_id)
         if not backup_root:
             return {"error": "Invalid synchronization backup"}
         transaction_path = os.path.join(backup_root, "transaction.json")
@@ -738,38 +728,38 @@ class ProjectSyncApiMixin:
 
         restored = []
         skipped = []
-        for change in reversed(transaction.get("changes", [])):
-            relative_path = change.get("path", "")
-            target = safe_real_child_path(registered_path, relative_path)
-            if not target:
-                skipped.append(relative_path)
-                continue
-            action = change.get("action")
-            current_hash = get_file_md5(target) if os.path.isfile(target) else ""
-            backup_name = change.get("backup", "")
-            backup = safe_real_child_path(backup_root, backup_name) if backup_name else ""
-            try:
-                if action == "add":
-                    if current_hash != change.get("after_hash", ""):
-                        skipped.append(relative_path)
-                        continue
-                    os.remove(target)
-                elif action == "modify":
-                    if current_hash != change.get("after_hash", "") or not os.path.isfile(backup):
-                        skipped.append(relative_path)
-                        continue
-                    atomic_copy_file(backup, target)
-                elif action == "delete":
-                    if current_hash or not os.path.isfile(backup):
-                        skipped.append(relative_path)
-                        continue
-                    atomic_copy_file(backup, target)
-                else:
+        with BackupReader(backup_root) as reader:
+            for change in reversed(transaction.get("changes", [])):
+                relative_path = change.get("path", "")
+                target = safe_real_child_path(registered_path, relative_path)
+                if not target:
                     skipped.append(relative_path)
                     continue
-                restored.append(relative_path)
-            except OSError:
-                skipped.append(relative_path)
+                action = change.get("action")
+                current_hash = get_file_md5(target) if os.path.isfile(target) else ""
+                backup_name = change.get("backup", "")
+                try:
+                    if action == "add":
+                        if current_hash != change.get("after_hash", ""):
+                            skipped.append(relative_path)
+                            continue
+                        os.remove(target)
+                    elif action == "modify":
+                        if current_hash != change.get("after_hash", "") or not reader.has(backup_name):
+                            skipped.append(relative_path)
+                            continue
+                        reader.restore(backup_name, target, change.get("before_hash", ""))
+                    elif action == "delete":
+                        if current_hash or not reader.has(backup_name):
+                            skipped.append(relative_path)
+                            continue
+                        reader.restore(backup_name, target, change.get("before_hash", ""))
+                    else:
+                        skipped.append(relative_path)
+                        continue
+                    restored.append(relative_path)
+                except OSError:
+                    skipped.append(relative_path)
 
         previous_manifest = transaction.get("previous_manifest", {})
         if isinstance(previous_manifest, dict):

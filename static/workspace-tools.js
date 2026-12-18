@@ -224,21 +224,48 @@ async function reviewQueueItem(item){if(toolBusy||item.status==='checking'||!ite
 }
 
 async function saveSyncResult(project,preview,result){
-  const report={project,at:new Date().toISOString(),summary:result.summary||preview.summary,changes:preview.changes||[],error:result.error||''};
+  const rows=preview.changes||[];
+  const report={project,at:new Date().toISOString(),summary:result.summary||preview.summary,changes:rows.slice(0,100),total_changes:rows.length,error:result.error||''};
   try{localStorage.setItem('skillhub.lastSyncResult',JSON.stringify(report));}catch(_){}
   if(result.history_warning)showToast(result.history_warning,'warning');
-  const stored=await window.pywebview.api.get_last_sync_result();
-  await showSyncResult(stored.report?.transaction_id===result.transaction_id?stored.report:report);
+  await showSyncResult(null,report);
 }
-async function showSyncResult(report){
+let syncResultViewId=0;
+async function showSyncResult(report,fallback=null){
+  const view=++syncResultViewId;
   if(!report){const r=await window.pywebview.api.get_last_sync_result();if(r.error)throw new Error(r.error);report=r.report;}
+  if(view!==syncResultViewId)return;
+  report=report||fallback;
   if(!openWorkspaceTool(uiText('最近同步结果','Latest sync result'),'sync'))return;
   if(!report){textBlock(uiText('暂无同步记录','No sync result yet'));return;}
   textBlock(report.project+'\n'+report.at);
   const labels={add:uiText('新增','Added'),adopt:uiText('纳管','Adopted'),modify:uiText('修改','Modified'),delete:uiText('移除','Removed'),preserve:uiText('保留','Preserved')};
   textBlock(Object.entries(report.summary||{}).map(([k,v])=>`${labels[k]||k}: ${v}`).join(' · '));
   if(report.error)textBlock(report.error);
-  for(const change of report.changes)textBlock((change.action||'')+' · '+(change.path||'')+'\n'+(change.diff||change.reason||''));
+  let shown=0,next=report.next_offset;
+  const total=report.total_changes??report.changes.length;
+  const active=()=>view===syncResultViewId&&toolKind==='sync'&&!toolCloseRequested;
+  function appendRows(rows){for(const change of rows.slice(0,100)){
+    const row=document.createElement('div');row.className='sync-result-row';toolBody.append(row);
+    textBlock((labels[change.action]||change.action||'')+' · '+(change.path||'')+'\n'+(change.reason||''),row);
+    if(change.diff_available&&report.transaction_id){const button=toolButton(uiText('查看差异','View diff'),async()=>{
+      button.disabled=true;
+      try{const detail=await window.pywebview.api.get_sync_change_detail(report.transaction_id,change.path);
+        if(!active())return;if(detail.error)throw new Error(detail.error);
+        textBlock(detail.diff||uiText('没有文本差异','No text diff'),row);button.remove();
+      }catch(error){button.disabled=false;throw error;}
+    },row);}
+    shown++;
+  }toolFooter.textContent=uiText('已显示 ','Showing ')+shown+' / '+total+uiText(' 项，差异按需读取',' changes; diffs load on demand');}
+  appendRows(report.changes);
+  if(next!==null&&next!==undefined){const more=toolButton(uiText('加载更多记录','Load more changes'),async()=>{
+    more.disabled=true;try{
+      const page=await window.pywebview.api.get_last_sync_result(next,100,report.transaction_id);
+      if(!active())return;if(page.error)throw new Error(page.error);
+      appendRows(page.report.changes);next=page.report.next_offset;
+      if(next===null)more.remove();else more.disabled=false;
+    }catch(error){more.disabled=false;throw error;}
+  });}
 }
 async function clearAiCredential(){
   if(!await showCustomDialog({title:uiText('清除 API Key？','Clear API key?'),message:uiText('模型和接口地址保留。','Model and base URL are retained.')}))return;

@@ -250,7 +250,7 @@ if __name__ == "__main__":
         width=1280,
         height=840,
         min_size=(720, 620),
-        background_color='#f6f8fa',
+        background_color='#0e1014' if api.theme == 'dark' else '#e7eaef',
         text_select=True,
     )
     api.set_window(window)

@@ -117,7 +117,7 @@ async function saveCollectionEditor(){
     const loaded=await window.pywebview.api.get_collection_editor_data(state.id);
     if(collectionEditorState!==state)return;if(loaded.error)throw new Error(loaded.error);
     state.items=loaded.items;state.versions=Object.fromEntries(loaded.items.map(item=>[item.filename,item.version]));state.collectionVersion=loaded.collection_version;state.shared=loaded.shared_rules;state.savedShared=loaded.shared_rules;state.sharedDirty=false;state.policies={};state.documents={};
-    await fetchSkills();if(currentProjectPath){await fetchProjects();queuePendingSyncSummary();}
+    await fetchSkills();if(currentProjectPath){await fetchProjects();if(typeof renderSkillsGrid==='function')renderSkillsGrid();queuePendingSyncSummary();}
     showToast(uiText('集合设置已保存','Collection settings saved'),'success');
   }catch(error){showToast(error.message,'error');if(collectionEditorState===state)retainCollectionEditorDraft(state);}
   finally{if(collectionEditorState===state){state.busy=false;renderCollectionEditor();}}

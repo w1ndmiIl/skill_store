@@ -1,13 +1,16 @@
 """Skill library query, editing, deletion, and restoration endpoints."""
 
+from contextlib import nullcontext
 import json
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 import copy
 from skillhub.infrastructure.json_store import file_lock
+from skillhub.infrastructure.display_sources import prefer_package_description
 from skillhub.infrastructure.transactions import capture_files, restore_files, persist_snapshot
 
 from skillhub.domain.catalog import parse_markdown_metadata
@@ -40,17 +43,32 @@ class LibraryApiMixin:
             self._display_localizations_path(), self._skill_import_paths()["catalog"],
         ])
 
-    def _cached_skill_metadata(self, path):
+    def _cached_skill_metadata(self, path, *, include_mtime: bool = False):
         stat = os.stat(path)
         signature = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
-        cache = getattr(self, "_skill_metadata_cache", {})
-        old = cache.get(path)
-        if not old or old[0] != signature:
+        lock = getattr(self, "_skill_metadata_lock", None)
+        if lock is None:
+            lock = self._skill_metadata_lock = threading.RLock()
+        with lock:
+            cache = getattr(self, "_skill_metadata_cache", {})
+            old = cache.get(path)
+            if old and old[0] == signature:
+                cached = old[1]
+                result = {**cached, "tags": list(cached.get("tags", []))}
+                if include_mtime:
+                    result["modified_at"] = old[2] if len(old) > 2 else stat.st_mtime
+                return result
+        parsed = parse_markdown_metadata(path)
+        with lock:
+            cache = getattr(self, "_skill_metadata_cache", {})
             if len(cache) >= 20000:
                 cache.clear()
-            cache[path] = (signature, parse_markdown_metadata(path))
+            cache[path] = (signature, parsed, stat.st_mtime)
             self._skill_metadata_cache = cache
-        return copy.deepcopy(cache[path][1])
+        result = {**parsed, "tags": list(parsed.get("tags", []))}
+        if include_mtime:
+            result["modified_at"] = stat.st_mtime
+        return result
 
     def get_skills(self):
         """Return list of all global skill metadata (files and directories)."""
@@ -58,23 +76,40 @@ class LibraryApiMixin:
 
     def _collect_skills(self, *, include_global_state: bool):
         """Collect library metadata with optional publication-state inspection."""
+        batch_ctx = (
+            self._global_state_batch()
+            if include_global_state and hasattr(self, "_global_state_batch")
+            else nullcontext()
+        )
+        with batch_ctx:
+            return self._collect_skills_in_batch(include_global_state=include_global_state)
+
+    def _collect_skills_in_batch(self, *, include_global_state: bool):
+        """Collect library metadata inside an active global-state batch."""
         skills = []
         os.makedirs(self.skills_dir, exist_ok=True)
         if os.path.exists(self.skills_dir):
-            for item in sorted(os.listdir(self.skills_dir)):
+            with os.scandir(self.skills_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+            for entry in entries:
+                item = entry.name
                 if item.startswith("."):
                     continue
-                fp = os.path.join(self.skills_dir, item)
-                if os.path.isdir(fp):
+                fp = entry.path
+                if entry.is_dir(follow_symlinks=True):
                     skill_fp = os.path.join(fp, "SKILL.md")
                     readme_fp = os.path.join(fp, "README.md")
                     if os.path.isfile(skill_fp):
-                        meta = self._cached_skill_metadata(skill_fp)
+                        meta = self._cached_skill_metadata(skill_fp, include_mtime=True)
                         meta["folder_kind"] = "standard"
                     elif os.path.exists(readme_fp):
-                        meta = self._cached_skill_metadata(readme_fp)
+                        meta = self._cached_skill_metadata(readme_fp, include_mtime=True)
                         meta["folder_kind"] = "bundle"
                     else:
+                        try:
+                            mtime = entry.stat().st_mtime
+                        except OSError:
+                            mtime = 0
                         meta = {
                             "title": item,
                             "emoji": "📦",
@@ -82,14 +117,15 @@ class LibraryApiMixin:
                             "tags": ["主控", "模板", "项目级"] if self.language == "zh" else ["Master", "Template", "Project-Level"],
                             "description": "主控模板文件夹" if self.language == "zh" else "Master template folder",
                             "folder_kind": "bundle",
+                            "modified_at": mtime,
                         }
                     meta["filename"] = item
                     meta["is_dir"] = True
                     if include_global_state:
                         meta.update(self._codex_global_skill_state(item, fp))
                     skills.append(meta)
-                elif os.path.isfile(fp) and item.lower().endswith(".md"):
-                    meta = self._cached_skill_metadata(fp)
+                elif entry.is_file(follow_symlinks=True) and item.lower().endswith(".md"):
+                    meta = self._cached_skill_metadata(fp, include_mtime=True)
                     meta["is_dir"] = False
                     if include_global_state:
                         meta.update(self._codex_global_skill_state(item, fp))
@@ -107,7 +143,7 @@ class LibraryApiMixin:
                 )
                 if not source or not os.path.isfile(source):
                     continue
-                meta = self._cached_skill_metadata(source)
+                meta = self._cached_skill_metadata(source, include_mtime=True)
                 meta.update({
                     "filename": virtual_id,
                     "display_filename": os.path.basename(relative_path),
@@ -123,14 +159,13 @@ class LibraryApiMixin:
 
         display_localizations = self._load_display_localizations()
         for skill in skills:
-            source = os.path.join(self.skills_dir, skill.get("virtual_parent", ""), skill.get("virtual_source", "")) if skill.get("is_virtual") else os.path.join(self.skills_dir, skill["filename"])
-            if os.path.isdir(source):
-                source = os.path.join(source, "SKILL.md" if skill.get("folder_kind") == "standard" else "README.md")
-            try:
-                skill["modified_at"] = os.stat(source).st_mtime
-            except OSError:
+            if "modified_at" not in skill:
                 skill["modified_at"] = 0
             self._apply_display_localization(skill, display_localizations)
+            if include_global_state and skill["filename"] in getattr(self, "_pending_descriptions", {}):
+                skill["display_translation_pending"] = True
+            if skill.get("folder_kind") == "standard" and include_global_state:
+                prefer_package_description(skill, os.path.join(self.skills_dir, skill["filename"]))
 
         skills_by_name = {
             skill["filename"]: skill for skill in skills
@@ -156,6 +191,7 @@ class LibraryApiMixin:
                     {},
                 )
                 if member_locale:
+                    skills_by_name[member].pop("display_description_source", None)
                     skills_by_name[member]["display_title"] = (
                         member_locale.get("title")
                         or skills_by_name[member]["title"]

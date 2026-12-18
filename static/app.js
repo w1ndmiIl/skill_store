@@ -5,7 +5,23 @@
 let projects = [];
 let skills = [];
 let currentProjectPath = null;
+let hydratingProjectPath = null;
+let projectSelectionDirty = false;
+let initialSkillsLoaded = false;
 let enabledSkills = new Set();
+
+function isProjectHydrated(proj) {
+  return Boolean(proj && (proj.error || (proj.skills_status && typeof proj.skills_status === 'object')));
+}
+
+function refreshIcons(root = null) {
+  if (typeof lucide === 'undefined' || typeof lucide.createIcons !== 'function') return;
+  try {
+    lucide.createIcons(root ? { root } : undefined);
+  } catch (_error) {
+    lucide.createIcons();
+  }
+}
 let editingFilename = null;
 let isViewingSkill = false;
 let displaySkillsByFilename = new Map();
@@ -56,6 +72,8 @@ let editorInitialSnapshot = null;
 let editorClosePending = false;
 let editorViewId = 0;
 let reviewResolve = null;
+let draggedProjectPath = null;
+let projectOrderSaving = false;
 
 // DOM cache
 const projectList = document.getElementById('project-list');
@@ -161,6 +179,7 @@ function activateModal(modal, preferredFocus = null) {
 function deactivateModal(modal) {
   if (!modal) return;
   modalViewIds.set(modal, (modalViewIds.get(modal) || 0) + 1);
+  if (modal.contains(document.activeElement)) document.activeElement.blur();
   modal.classList.remove('active');
   modal.setAttribute('aria-hidden', 'true');
   modal.setAttribute('inert', '');
@@ -218,23 +237,45 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (event.key === 'Escape') {
-    event.preventDefault();
-    event.stopPropagation();
-    const closeActions = {
-      'dialog-modal': closeDialogModal,
-      'review-modal': () => closeStructuredReview(false),
-      'editor-modal': closeEditorModal,
-      'project-rules-editor': closeProjectRulesEditor,
-      'workspace-tool-modal': closeWorkspaceTool,
-      'collection-modal': closeCollectionModal,
-      'collection-editor': closeCollectionEditor,
-      'global-target-modal': closeGlobalTargetModal,
-      'settings-modal': closeSettingsModal,
-      'ai-modal': closeAIModal,
-    };
-    closeActions[modal.id]?.();
+    if (modal) {
+      event.preventDefault();
+      event.stopPropagation();
+      const closeActions = {
+        'dialog-modal': closeDialogModal,
+        'review-modal': () => closeStructuredReview(false),
+        'editor-modal': closeEditorModal,
+        'project-rules-editor': closeProjectRulesEditor,
+        'project-profile-modal': () => projectProfile.close(),
+        'workspace-tool-modal': closeWorkspaceTool,
+        'collection-modal': closeCollectionModal,
+        'collection-editor': closeCollectionEditor,
+        'global-target-modal': closeGlobalTargetModal,
+        'settings-modal': closeSettingsModal,
+        'ai-modal': closeAIModal,
+      };
+      closeActions[modal.id]?.();
+    }
+    return;
   }
 }, true);
+
+document.addEventListener('keydown', event => {
+  if (!searchInput) return;
+  const activeModal = document.querySelector('.modal-overlay.active');
+  if (activeModal || skillDrawer?.classList.contains('active')) return;
+  const isSearchShortcut = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k';
+  const targetTag = event.target?.tagName;
+  const isEditable = event.target?.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(targetTag);
+  if (isSearchShortcut || (!isEditable && event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey)) {
+    event.preventDefault();
+    searchInput.focus();
+    searchInput.select();
+  } else if (document.activeElement === searchInput && event.key === 'Escape') {
+    event.preventDefault();
+    if (searchInput.value) clearSkillSearch();
+    else searchInput.blur();
+  }
+});
 
 // ------------------------------------------
 // Bilingual i18n Dictionary
@@ -702,17 +743,23 @@ const categoryTranslations = {
   }
 };
 
-// Wait for pywebview bridge
+// Render initial static icons immediately, then wait for pywebview bridge
+document.addEventListener('DOMContentLoaded', () => {
+  refreshIcons();
+});
+
 window.addEventListener('pywebviewready', () => {
   init();
 });
 
 async function init() {
   await fetchConfig();
-  await showStorageHealth();
-  await fetchSkills();
-  await fetchProjects();
-  lucide.createIcons();
+  await Promise.all([
+    showStorageHealth(),
+    fetchSkills(),
+    fetchProjects(),
+  ]);
+  refreshIcons();
   checkForUnregisteredSkills();
 }
 
@@ -790,6 +837,12 @@ function applyLanguage(lang) {
     document.querySelector('.content-toolbar h3').textContent = t.listHeaderProject;
   }
   searchInput.placeholder = t.searchPlaceholder;
+  const clearSearchBtn = document.getElementById('btn-clear-search');
+  if (clearSearchBtn) {
+    const clearLabel = lang === 'zh' ? '清空搜索' : 'Clear search';
+    clearSearchBtn.title = clearLabel;
+    clearSearchBtn.setAttribute('aria-label', clearLabel);
+  }
   document.getElementById('btn-refresh-skills').title = lang === 'zh' ? '刷新全局技能库' : 'Refresh Global Skills';
   document.getElementById('skill-list-header-skill').textContent = t.tableSkill;
   document.getElementById('skill-list-header-description').textContent = t.tableDescription;
@@ -895,8 +948,8 @@ function applyLanguage(lang) {
     ? '导入时生成双语说明'
     : 'Generate bilingual descriptions on import';
   document.getElementById('settings-desc-ai-display-translation').textContent = lang === 'zh'
-    ? '仅将 Skill 标题和说明发送到已配置的 AI；翻译只用于界面显示，不修改 SKILL.md。'
-    : 'Sends only the Skill title and description to the configured AI. Translations are display-only and never modify SKILL.md.';
+    ? '开启后，手动或 Agent 导入及 AI 新建时，仅将标题和简介发送给已配置的 AI。关闭或翻译失败时，中文界面优先使用本地摘要。原文件保持不变。'
+    : 'For manual and Agent imports and AI-created Skills, only titles and descriptions go to the configured AI. Chinese display can use local summaries when translation is off or unavailable. Source files stay unchanged.';
   document.getElementById('settings-label-aimodel').textContent = t.settingsLabelAimodel;
   document.getElementById('settings-desc-aimodel').textContent = t.settingsDescAimodel;
   document.getElementById('settings-label-reasoning').textContent = lang === 'zh' ? 'DeepSeek 思考强度' : 'DeepSeek reasoning effort';
@@ -914,7 +967,7 @@ function applyLanguage(lang) {
   if (typeof updateAgentDialogControls === 'function') {
     updateAgentDialogControls();
   }
-  lucide.createIcons();
+  refreshIcons();
 }
 
 // ------------------------------------------
@@ -929,35 +982,113 @@ async function fetchSkills({ throwOnError = false } = {}) {
     if (request !== fetchSkills.requestId || (typeof skillsDirPath !== 'undefined' && library !== skillsDirPath.textContent)) return false;
     if (!Array.isArray(result)) throw new Error(result?.error || 'Invalid skill list');
     skills = result;
+    if (typeof initialSkillsLoaded !== 'undefined') initialSkillsLoaded = true;
     renderCategoryFilterBar();
     renderSkillsGrid();
+    if (result.some(item => item.display_translation_pending)) {
+      void completeImportDescriptions(library);
+    }
     return true;
   } catch (e) {
     if (request !== fetchSkills.requestId) return false;
+    if (typeof initialSkillsLoaded !== 'undefined' && !initialSkillsLoaded) {
+      initialSkillsLoaded = true;
+      renderSkillsGrid();
+    }
     if (throwOnError) throw e;
     showToast(locales[currentLanguage].toastLoadFail + e, 'error');
     return false;
   }
 }
 
+// The server accepts no file names from the UI. Only new, committed imports
+// from this session can queue a request. Never block displaying the local text.
+async function completeImportDescriptions(library) {
+  if (completeImportDescriptions.running) {
+    completeImportDescriptions.again = true;
+    return;
+  }
+  completeImportDescriptions.running = true;
+  let updated = 0;
+  try {
+    do {
+      completeImportDescriptions.again = false;
+      const result = await window.pywebview.api.complete_import_descriptions();
+      if (library !== skillsDirPath.textContent) break;
+      updated += result?.updated || 0;
+      if (!result?.remaining && !completeImportDescriptions.again) break;
+    } while (true);
+  } catch (_) {
+    // Local descriptions remain available even if the AI provider fails.
+  } finally {
+    completeImportDescriptions.running = false;
+  }
+  if ((updated && library === skillsDirPath.textContent) || completeImportDescriptions.again) {
+    await fetchSkills();
+  }
+}
+
 async function fetchProjects({ throwOnError = false, projectPath = '' } = {}) {
-  const request = fetchProjects.requestId = (fetchProjects.requestId || 0) + 1;
+  const request = projectPath
+    ? (fetchProjects.singleRequestId = (fetchProjects.singleRequestId || 0) + 1)
+    : (fetchProjects.requestId = (fetchProjects.requestId || 0) + 1);
   const library = typeof skillsDirPath === 'undefined' ? '' : skillsDirPath.textContent;
   try {
     const result = projectPath ? await window.pywebview.api.get_project(projectPath) : await window.pywebview.api.get_projects();
-    if (request !== fetchProjects.requestId || (typeof skillsDirPath !== 'undefined' && library !== skillsDirPath.textContent)) return false;
+    const activeRequest = projectPath ? fetchProjects.singleRequestId : fetchProjects.requestId;
+    if (request !== activeRequest || (typeof skillsDirPath !== 'undefined' && library !== skillsDirPath.textContent)) return false;
     if (projectPath) {
-      if (!result || typeof result !== 'object' || result.error || result.path !== projectPath) throw new Error(result?.error || 'Invalid project');
+      if (!result || typeof result !== 'object' || result.path !== projectPath || (result.error && !('skills_status' in result))) {
+        throw new Error(result?.error || 'Invalid project');
+      }
       projects = projects.map(p => p.path === projectPath ? result : p);
+      if (
+        typeof currentProjectPath !== 'undefined'
+        && currentProjectPath === projectPath
+        && typeof hydratingProjectPath !== 'undefined'
+        && hydratingProjectPath === projectPath
+      ) {
+        hydratingProjectPath = null;
+        if (result.error) showToast(currentLanguage === 'zh' ? `项目路径无法访问: ${result.error}` : `Project path inaccessible: ${result.error}`, 'warning');
+        if (typeof _loadProjectState === 'function') {
+          _loadProjectState(result);
+          return true;
+        }
+      }
       renderProjectsList(); updateStatistics(); return true;
     }
     if (!Array.isArray(result)) throw new Error(result?.error || 'Invalid project list');
     projects = result;
+    if (typeof currentProjectPath !== 'undefined' && currentProjectPath) {
+      const activeProj = projects.find(p => p.path === currentProjectPath);
+      const wasHydrating = typeof hydratingProjectPath !== 'undefined' && hydratingProjectPath === currentProjectPath;
+      const isDirty = typeof projectSelectionDirty !== 'undefined' && projectSelectionDirty;
+      if (activeProj && (wasHydrating || !isDirty)) {
+        if (wasHydrating) {
+          hydratingProjectPath = null;
+          if (activeProj.error) showToast(currentLanguage === 'zh' ? `项目路径无法访问: ${activeProj.error}` : `Project path inaccessible: ${activeProj.error}`, 'warning');
+        }
+        if (typeof _loadProjectState === 'function') {
+          _loadProjectState(activeProj);
+          return true;
+        }
+      }
+    }
     renderProjectsList();
     updateStatistics();
     return true;
   } catch (e) {
-    if (request !== fetchProjects.requestId) return false;
+    const activeRequest = projectPath ? fetchProjects.singleRequestId : fetchProjects.requestId;
+    if (request !== activeRequest) return false;
+    if (
+      projectPath
+      && typeof hydratingProjectPath !== 'undefined'
+      && hydratingProjectPath === projectPath
+    ) {
+      hydratingProjectPath = null;
+      if (typeof renderSkillsGrid === 'function') renderSkillsGrid();
+      if (typeof updateStatistics === 'function') updateStatistics();
+    }
     if (throwOnError) throw e;
     showToast(locales[currentLanguage].toastProjectFail + e, 'error');
     return false;
@@ -969,7 +1100,7 @@ function updateStatistics() {
   const savedProject = projects.find(p => p.path === currentProjectPath);
   if (resetSelection) {
     const saved = Array.isArray(savedProject?.enabled_skills) ? savedProject.enabled_skills : [];
-    resetSelection.hidden = !currentProjectPath || !Array.isArray(savedProject?.enabled_skills)
+    resetSelection.hidden = !currentProjectPath || (typeof hydratingProjectPath !== 'undefined' && hydratingProjectPath === currentProjectPath) || !Array.isArray(savedProject?.enabled_skills)
       || (saved.length === enabledSkills.size && saved.every(name => enabledSkills.has(name)));
     resetSelection.textContent = currentLanguage === 'zh' ? '恢复已保存配置' : 'Restore saved selection';
   }
@@ -977,6 +1108,13 @@ function updateStatistics() {
     toolbarStats.style.display = 'none';
     pendingSyncSummary = null;
     if (syncBarSummary) syncBarSummary.textContent = currentLanguage === 'zh' ? '选择项目后可预览同步变更' : 'Select a project to preview sync changes';
+    return;
+  }
+  if (typeof hydratingProjectPath !== 'undefined' && hydratingProjectPath === currentProjectPath) {
+    const loadingText = currentLanguage === 'zh' ? '正在读取项目装载状态…' : 'Loading project status…';
+    toolbarStats.innerHTML = `<span class="toolbar-loading">${escapeHtml(loadingText)}</span>`;
+    toolbarStats.style.display = 'flex';
+    if (syncBarSummary) syncBarSummary.textContent = loadingText;
     return;
   }
   const proj = projects.find(p => p.path === currentProjectPath);
@@ -1113,6 +1251,79 @@ function handleShowLibrary() {
   renderProjectsList();
 }
 
+function clearProjectDragState() {
+  draggedProjectPath = null;
+  projectList.querySelectorAll('.project-item').forEach(item => {
+    item.classList.remove('dragging', 'drop-before', 'drop-after');
+  });
+}
+
+async function reorderProject(sourcePath, targetPath, after = false) {
+  if (projectOrderSaving || sourcePath === targetPath) return;
+  const source = projects.find(item => item.path === sourcePath);
+  if (!source || !projects.some(item => item.path === targetPath)) return;
+  const reordered = projects.filter(item => item.path !== sourcePath);
+  const position = reordered.findIndex(item => item.path === targetPath) + (after ? 1 : 0);
+  reordered.splice(position, 0, source);
+  if (reordered.every((item, index) => item.path === projects[index].path)) return;
+  fetchProjects.requestId = (fetchProjects.requestId || 0) + 1;
+  projectOrderSaving = true;
+  renderProjectsList();
+  try {
+    const result = await window.pywebview.api.reorder_projects(reordered.map(item => item.path));
+    if (!result?.ok) throw new Error(result?.error || 'Project order was not saved');
+    fetchProjects.requestId = (fetchProjects.requestId || 0) + 1;
+    const current = new Map(projects.map(item => [item.path, item]));
+    projects = reordered.map(item => current.get(item.path) || item);
+    showToast(currentLanguage === 'zh' ? '项目顺序已保存' : 'Project order saved', 'success');
+  } catch (error) {
+    showToast((currentLanguage === 'zh' ? '排序保存失败：' : 'Could not save project order: ') + error.message, 'error');
+  } finally {
+    projectOrderSaving = false;
+    renderProjectsList();
+  }
+}
+
+function attachProjectDragEvents(item, project) {
+  const handle = item.querySelector('.project-drag-handle');
+  handle.disabled = projectOrderSaving;
+  handle.addEventListener('click', event => event.stopPropagation());
+  handle.addEventListener('dragstart', event => {
+    if (projectOrderSaving) { event.preventDefault(); return; }
+    draggedProjectPath = project.path;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', project.path);
+    item.classList.add('dragging');
+  });
+  handle.addEventListener('dragend', clearProjectDragState);
+  handle.addEventListener('keydown', event => {
+    if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+    event.preventDefault();
+    const offset = event.key === 'ArrowDown' ? 1 : -1;
+    const target = projects[projects.findIndex(value => value.path === project.path) + offset];
+    if (target) void reorderProject(project.path, target.path, offset > 0);
+  });
+  item.addEventListener('dragover', event => {
+    if (!draggedProjectPath || draggedProjectPath === project.path || projectOrderSaving) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    const after = event.clientY > item.getBoundingClientRect().top + item.offsetHeight / 2;
+    projectList.querySelectorAll('.project-item').forEach(row => row.classList.remove('drop-before', 'drop-after'));
+    item.classList.add(after ? 'drop-after' : 'drop-before');
+  });
+  item.addEventListener('dragleave', event => {
+    if (!item.contains(event.relatedTarget)) item.classList.remove('drop-before', 'drop-after');
+  });
+  item.addEventListener('drop', event => {
+    if (!draggedProjectPath || projectOrderSaving) return;
+    event.preventDefault();
+    const source = draggedProjectPath;
+    const after = item.classList.contains('drop-after');
+    clearProjectDragState();
+    void reorderProject(source, project.path, after);
+  });
+}
+
 function renderProjectsList() {
   updateWorkspaceMode();
   projectList.innerHTML = '';
@@ -1130,20 +1341,28 @@ function renderProjectsList() {
     const errorBadge = proj.error
       ? `<span style="font-size:0.65rem;color:#d1242f;font-weight:600;">⚠️ ${currentLanguage === 'zh' ? '路径无效' : 'Invalid Path'}</span>`
       : '';
+    const mountedCount = (!proj.error && proj.skills_status)
+      ? Object.values(proj.skills_status).filter(s => s === 'synced' || s === 'out_of_sync').length
+      : 0;
+    const countBadge = mountedCount > 0
+      ? `<span class="project-mounted-badge" title="${escapeHtml(currentLanguage === 'zh' ? `已装载 ${mountedCount} 个 Skill` : `${mountedCount} Skills loaded`)}">${mountedCount}</span>`
+      : '';
     const encodedPath = encodeURIComponent(proj.path);
     const escapedPath = proj.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     item.innerHTML = `
+      <button type="button" class="project-drag-handle" draggable="true" aria-label="${escapeHtml(currentLanguage === 'zh' ? `拖动排序 ${proj.name}，也可按 Alt 加上下方向键` : `Reorder ${proj.name}; drag or press Alt and arrow keys`)}" title="${currentLanguage === 'zh' ? '拖动排序 · Alt + ↑ / ↓' : 'Drag to reorder · Alt + ↑ / ↓'}"><i data-lucide="grip-vertical" aria-hidden="true"></i></button>
       <button type="button" class="project-details" onclick="handleSelectProject(decodeURIComponent('${encodedPath}'))" aria-label="${escapeHtml(currentLanguage === 'zh' ? `打开项目 ${proj.name}` : `Open project ${proj.name}`)}">
-        <span class="project-name">${escapeHtml(proj.name)}</span>
+        <span class="project-name-row"><span class="project-name">${escapeHtml(proj.name)}</span>${countBadge}</span>
         <span class="project-path">${escapeHtml(proj.path)}</span>
         ${errorBadge}
       </button>
       <button class="delete-project-btn btn-icon" onclick="handleDeleteProject(event, '${escapedPath}')" title="移除项目">
         <i data-lucide="trash-2" style="width:14px;height:14px;"></i>
       </button>`;
+    attachProjectDragEvents(item, proj);
     projectList.appendChild(item);
   });
-  lucide.createIcons();
+  refreshIcons(projectList);
 }
 
 function getSmartEmojiAndTags(skill) {
@@ -1269,6 +1488,22 @@ function resolveCollectionDisplayMetadata(primary, collectionId, childCount, lan
 // COLLECTION_DISPLAY_METADATA_HELPER_END
 
 function buildDisplaySkills() {
+  const activeProject = currentProjectPath
+    ? (projects.find(project => project.path === currentProjectPath) || null)
+    : null;
+  const cacheKey = buildDisplaySkills._cacheKey;
+  if (
+    buildDisplaySkills._cacheValue &&
+    cacheKey &&
+    cacheKey[0] === skills &&
+    cacheKey[1] === currentProjectPath &&
+    cacheKey[2] === currentLanguage &&
+    cacheKey[3] === activeProject &&
+    cacheKey[4] === globalSkillTargetOptions
+  ) {
+    return buildDisplaySkills._cacheValue;
+  }
+
   const groups = new Map();
   skills.forEach(skill => {
     const collectionId = skill.collection?.id;
@@ -1370,16 +1605,26 @@ function buildDisplaySkills() {
   // Project-only skills are a read-only supplement in project mode. Keeping
   // them out of `skills` ensures imports, collections, and sync inputs remain
   // based solely on the global library.
-  if (currentProjectPath) {
-    const activeProject = projects.find(project => project.path === currentProjectPath);
-    if (activeProject && !activeProject.error) {
-      (activeProject.project_skills || []).forEach(skill => display.push(skill));
-      if (activeProject.project_rules) display.unshift(activeProject.project_rules);
-    }
+  if (activeProject && !activeProject.error) {
+    (activeProject.project_skills || []).forEach(skill => display.push(skill));
+    if (activeProject.project_rules) display.unshift(activeProject.project_rules);
   }
+  display.forEach(item => {
+    item._searchText = [
+      item.title,
+      item.display_title,
+      item.description,
+      item.display_description,
+      item.filename,
+      item.search_text || '',
+      ...(item.tags || []),
+    ].join(' ').toLowerCase();
+  });
   displaySkillsByFilename = new Map(
     display.map(skill => [skill.filename, skill])
   );
+  buildDisplaySkills._cacheKey = [skills, currentProjectPath, currentLanguage, activeProject, globalSkillTargetOptions];
+  buildDisplaySkills._cacheValue = display;
   return display;
 }
 
@@ -1392,6 +1637,11 @@ function handleCardsGridClick(event) {
   const filename = getCardFilename(event);
   if (!filename) return;
   const displaySkill = displaySkillsByFilename.get(filename);
+  if (displaySkill?.project_rules && event.target.closest('.js-project-profile')) {
+    event.stopPropagation();
+    projectProfile.open(displaySkill.project_path || currentProjectPath);
+    return;
+  }
   if (displaySkill?.project_rules && event.target.closest('.js-edit-project-rules')) {
     event.stopPropagation();openProjectRulesEditor(displaySkill.project_path || currentProjectPath);return;
   }
@@ -1592,7 +1842,6 @@ function renderCategoryFilterBar() {
   html += uniqueCanonicalCategories.map(renderPill).join('');
   
   categoryFilterBar.innerHTML = html;
-  lucide.createIcons();
 }
 
 // Handle category select
@@ -1657,12 +1906,22 @@ function getSkillRowState(skill, { activeProj, statusMap, managedSkills, detache
   let isPartiallyChecked = false;
 
   if (skill.project_rules) {
-    const label = skill.available
-      ? (currentLanguage === 'zh' ? '手动维护' : 'User maintained')
-      : (currentLanguage === 'zh' ? '尚未创建' : 'Not created');
-    statusHTML = `<span class="status-badge library">${label}</span>`;
+    const state = skill.profile_status || (skill.available ? 'manual' : 'empty');
+    const labels = currentLanguage === 'zh'
+      ? { empty: '待配置', manual: '已有手写规约', configured: '已配置', invalid: '请检查文件' }
+      : { empty: 'Set up', manual: 'Manual rules', configured: 'Configured', invalid: 'Check file' };
+    statusHTML = `<span class="status-badge ${state === 'configured' ? 'synced' : 'library'}">${labels[state]}</span>`;
   } else if (skill.project_only) {
     statusHTML = `<span class="status-badge library"><span class="status-dot"></span>${currentLanguage === 'zh' ? '项目独有 · 只读' : 'Project-only · Read-only'}</span>`;
+  } else if (
+    currentProjectPath
+    && (
+      (typeof hydratingProjectPath !== 'undefined' && hydratingProjectPath === currentProjectPath)
+      || (activeProj && typeof isProjectHydrated === 'function' && !isProjectHydrated(activeProj))
+    )
+  ) {
+    const label = currentLanguage === 'zh' ? '读取中…' : 'Loading…';
+    statusHTML = `<span class="status-badge loading"><span class="status-dot"></span>${label}</span>`;
   } else if (currentProjectPath && activeProj && !activeProj.error) {
     let physicalStatus = statusMap[skill.filename] || 'unloaded';
     let isLocallyEnabled = enabledSkills.has(skill.filename);
@@ -1780,6 +2039,7 @@ function updateSkillSelectionRows(filenames) {
 }
 
 function renderSkillsGrid() {
+  if (typeof updateSearchControls === 'function') updateSearchControls();
   let filtered = buildDisplaySkills();
   if (typeof workspaceFilterSkills === "function") filtered = workspaceFilterSkills(filtered);
   const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
@@ -1790,7 +2050,7 @@ function renderSkillsGrid() {
   // Filter by Search Query
   if (query) {
     filtered = filtered.filter(s => {
-      const text = [
+      const text = s._searchText || [
         s.title,
         s.description,
         s.filename,
@@ -1813,9 +2073,19 @@ function renderSkillsGrid() {
   cardsGrid.innerHTML = '';
   if (filtered.length === 0) {
     if (skills.length === 0 && !query && !activeCategoryFilter) {
+      if (typeof initialSkillsLoaded !== 'undefined' && !initialSkillsLoaded) {
+        cardsGrid.innerHTML = `
+          <div class="empty-state skills-loading-state" style="grid-column:1/-1;">
+            <div class="empty-state-icon"><i data-lucide="loader-2" class="spinning"></i></div>
+            <h4>${currentLanguage === 'zh' ? '正在加载技能库…' : 'Loading Skill library…'}</h4>
+            <p>${currentLanguage === 'zh' ? '正在读取本地技能与全局状态' : 'Reading local skills and global status'}</p>
+          </div>`;
+        refreshIcons(cardsGrid);
+        return;
+      }
       cardsGrid.innerHTML = `
         <div class="empty-state first-run-empty" style="grid-column:1/-1;">
-          <div class="empty-state-icon">🧭</div>
+          <div class="empty-state-icon"><i data-lucide="compass"></i></div>
           <h4>${currentLanguage === 'zh' ? '从第一个技能开始' : 'Start with your first skill'}</h4>
           <p>${currentLanguage === 'zh' ? '导入已有 Skill，或创建一份自己的项目规范；之后关联项目并预览同步变更。' : 'Import an existing Skill or create your own guideline, then link a project and preview the sync.'}</p>
           <div class="first-run-steps">
@@ -1828,14 +2098,16 @@ function renderSkillsGrid() {
             <button class="btn btn-secondary" onclick="handleCreateSkill()">${currentLanguage === 'zh' ? '新建技能' : 'Create a Skill'}</button>
           </div>
         </div>`;
+      refreshIcons(cardsGrid);
       return;
     }
     cardsGrid.innerHTML = `
       <div class="empty-state" style="grid-column:1/-1;">
-        <div class="empty-state-icon">🔍</div>
+        <div class="empty-state-icon"><i data-lucide="search"></i></div>
         <h4>${currentLanguage === 'zh' ? '未找到匹配的技能' : 'No matching skills found'}</h4>
         <p>${currentLanguage === 'zh' ? '请更换关键词或新建技能' : 'Change keywords or create a new skill'}</p>
       </div>`;
+    refreshIcons(cardsGrid);
     return;
   }
 
@@ -1855,11 +2127,13 @@ function renderSkillsGrid() {
     const { statusHTML, isChecked, isPartiallyChecked } = getSkillRowState(skill, rowContext);
 
     // Display translations are metadata-only; the source SKILL.md stays intact.
-    const resolvedTitle = skill.display_title || skill.title;
+    const resolvedTitle = skill.project_rules
+      ? (currentLanguage === 'zh' ? '项目配置' : 'Project settings')
+      : (skill.display_title || skill.title);
     let resolvedDesc = skill.project_rules
-      ? (currentLanguage === 'zh' ? '当前项目的固定开发规约' : 'Fixed development rules for this project')
+      ? (currentLanguage === 'zh' ? '当前项目的固定开发规约 · 目录、运行、验证与交付' : 'Local rules for development, testing and delivery')
       : (skill.display_description || skill.description);
-    if (skill.description === '此技能暂无详细描述信息。') {
+    if (!skill.display_description && skill.description === '此技能暂无详细描述信息。') {
       resolvedDesc = locales[currentLanguage].defaultDesc;
     }
 
@@ -1879,6 +2153,9 @@ function renderSkillsGrid() {
     const safeMainTitle = escapeHtml(mainTitle);
     const safeSubTitle = escapeHtml(subTitle);
     const safeDesc = escapeHtml(resolvedDesc);
+    const descriptionHint = skill.display_description_source === 'local' && currentLanguage === 'zh'
+      ? escapeHtml('本地摘要 · ' + resolvedDesc + '\n原文 · ' + (skill.description || ''))
+      : safeDesc;
     const displayFilename = skill.is_collection
       ? `${skill.collection_child_count} ${currentLanguage === 'zh' ? '个子技能' : 'child skills'}`
       : (skill.display_filename || skill.filename);
@@ -1897,7 +2174,10 @@ function renderSkillsGrid() {
       ? (currentLanguage === 'zh' ? '管理子技能' : 'Manage child skills')
       : (currentLanguage === 'zh' ? '查看子技能' : 'View child skills');
     const actionButtons = skill.project_rules
-      ? `<button type="button" class="row-action-button js-edit-project-rules" title="${currentLanguage === 'zh' ? '编辑项目规约' : 'Edit project rules'}" aria-label="${currentLanguage === 'zh' ? '编辑项目规约' : 'Edit project rules'}"><i data-lucide="pencil"></i></button>`
+      ? `<button type="button" class="btn js-project-profile">${skill.profile_status === 'configured'
+          ? (currentLanguage === 'zh' ? '编辑配置' : 'Settings')
+          : (currentLanguage === 'zh' ? '填写配置' : 'Set up')}</button>
+         <button type="button" class="row-action-button js-edit-project-rules" title="${currentLanguage === 'zh' ? '编辑 AGENTS.md 原文' : 'Edit AGENTS.md source'}" aria-label="${currentLanguage === 'zh' ? '编辑 AGENTS.md 原文' : 'Edit AGENTS.md source'}"><i data-lucide="pencil"></i></button>`
       : skill.project_only
       ? ''
       : skill.is_collection
@@ -1923,14 +2203,14 @@ function renderSkillsGrid() {
           <span class="skill-file" title="${safeFilename}">${skill.is_collection ? '<i data-lucide="layers-3"></i>' : ''}${safeFilename}</span>
         </div>
       </div>
-      <p class="skill-row-description" title="${safeDesc}">${safeDesc}</p>
+      <p class="skill-row-description" title="${descriptionHint}">${safeDesc}</p>
       <div class="skill-row-category">
         <span>${escapeHtml(localizedCategory)}</span>
         <div class="card-tags">${tagsHTML}</div>
       </div>
       <div class="skill-row-status">${statusHTML}</div>
       <div class="skill-row-actions">
-        ${currentProjectPath && activeProj && !activeProj.error && !skill.project_only ? `
+        ${currentProjectPath && activeProj && !activeProj.error && !skill.project_only && (typeof isProjectHydrated !== 'function' || isProjectHydrated(activeProj)) && (typeof hydratingProjectPath === 'undefined' || hydratingProjectPath !== currentProjectPath) ? `
           <label class="switch row-mount-toggle" title="${locales[currentLanguage].toggleLabel}">
             <input type="checkbox" class="js-toggle-skill" ${isChecked ? 'checked' : ''}>
             <span class="slider"></span>
@@ -1946,7 +2226,8 @@ function renderSkillsGrid() {
     fragment.appendChild(card);
   });
   cardsGrid.appendChild(fragment);
-  lucide.createIcons();
+  if (typeof refreshIcons === 'function') refreshIcons(cardsGrid);
+  else lucide.createIcons();
 }
 
 function globalTargetIcon(targetId) {
@@ -2024,7 +2305,7 @@ function openGlobalTargetModal(skill) {
       </label>`;
   }).join('');
   activateModal(globalTargetModal, skillGlobalTargets.querySelector('input:not([disabled])'));
-  lucide.createIcons();
+  refreshIcons(globalTargetModal);
 }
 
 function closeGlobalTargetModal() {
@@ -2125,6 +2406,8 @@ async function handleCreateSkill() {
 function handleSelectProject(path) {
   if (currentProjectPath === path) {
     currentProjectPath = null;
+    hydratingProjectPath = null;
+    projectSelectionDirty = false;
     pendingSyncRequestId++;
     clearTimeout(pendingSyncTimer);
     pendingSyncTimer = null;
@@ -2140,15 +2423,37 @@ function handleSelectProject(path) {
     renderCategoryFilterBar();
     renderSkillsGrid();
     updateStatistics();
-    lucide.createIcons();
     showToast(locales[currentLanguage].exitProjectMode, 'success');
     return;
   }
 
   const proj = projects.find(p => p.path === path);
   if (!proj) return;
-  if (proj.error) showToast(currentLanguage === 'zh' ? `项目路径无法访问: ${proj.error}` : `Project path inaccessible: ${proj.error}`, 'warning');
   currentProjectPath = path;
+  projectSelectionDirty = false;
+  if (!isProjectHydrated(proj)) {
+    hydratingProjectPath = path;
+    enabledSkills.clear();
+    pendingSyncRequestId++;
+    clearTimeout(pendingSyncTimer);
+    pendingSyncTimer = null;
+    pendingSyncQueued = false;
+    pendingSyncSummary = null;
+    currentProjectTitle.textContent = proj.name;
+    currentProjectDesc.innerHTML = `<i data-lucide="folder" style="width:14px;height:14px;display:inline-block;vertical-align:middle;margin-right:4px;"></i>${escapeHtml(proj.path)}`;
+    syncBtn.setAttribute('disabled', 'true');
+    syncBtn.classList.remove('pulsing-btn', 'active');
+    undoSyncBtn.disabled = true;
+    renderProjectsList();
+    renderCategoryFilterBar();
+    renderSkillsGrid();
+    updateStatistics();
+    refreshIcons(currentProjectDesc);
+    void fetchProjects({ projectPath: path });
+    return;
+  }
+  hydratingProjectPath = null;
+  if (proj.error) showToast(currentLanguage === 'zh' ? `项目路径无法访问: ${proj.error}` : `Project path inaccessible: ${proj.error}`, 'warning');
   _loadProjectState(proj);
 }
 
@@ -2166,6 +2471,8 @@ function restoreSavedProjectSelection() {
 }
 
 function _loadProjectState(proj) {
+  hydratingProjectPath = null;
+  projectSelectionDirty = false;
   enabledSkills.clear();
   if (Array.isArray(proj.enabled_skills)) {
     proj.enabled_skills.forEach(filename => enabledSkills.add(filename));
@@ -2176,18 +2483,27 @@ function _loadProjectState(proj) {
   }
   currentProjectTitle.textContent = proj.name;
   currentProjectDesc.innerHTML = `<i data-lucide="folder" style="width:14px;height:14px;display:inline-block;vertical-align:middle;margin-right:4px;"></i>${escapeHtml(proj.path)}`;
-  syncBtn.removeAttribute('disabled');
-  syncBtn.classList.add('pulsing-btn');
+  syncBtn.classList.remove('active');
+  if (proj.error) {
+    syncBtn.setAttribute('disabled', 'true');
+    syncBtn.classList.remove('pulsing-btn');
+  } else {
+    syncBtn.removeAttribute('disabled');
+    syncBtn.classList.add('pulsing-btn');
+  }
   undoSyncBtn.disabled = !proj.can_undo_sync;
   renderProjectsList();
   renderCategoryFilterBar();
   renderSkillsGrid();
   updateStatistics();
-  queuePendingSyncSummary();
-  lucide.createIcons();
+  if (!proj.error) queuePendingSyncSummary();
+  else pendingSyncSummary = null;
+  refreshIcons(currentProjectDesc);
 }
 
 function handleToggleSkill(filename, isEnabled) {
+  if (typeof hydratingProjectPath !== 'undefined' && hydratingProjectPath === currentProjectPath) return;
+  if (typeof projectSelectionDirty !== 'undefined') projectSelectionDirty = true;
   if (isEnabled) enabledSkills.add(filename);
   else enabledSkills.delete(filename);
   syncBtn.classList.add('active');
@@ -2196,6 +2512,8 @@ function handleToggleSkill(filename, isEnabled) {
 }
 
 function handleToggleCollectionMount(collectionSkill, isEnabled) {
+  if (typeof hydratingProjectPath !== 'undefined' && hydratingProjectPath === currentProjectPath) return;
+  if (typeof projectSelectionDirty !== 'undefined') projectSelectionDirty = true;
   collectionSkill.collection_members
     .filter(member => member.collection?.effective_enabled)
     .forEach(member => {
@@ -2751,6 +3069,14 @@ function formatImportPreview(preview) {
     `${isZh ? '类型' : 'Type'}: ${kindLabels[preview.kind] || preview.kind}`,
     `${isZh ? '处理方式' : 'Processing'}: ${processingMode}`
   ];
+  const appendDisplay = (item, indent = '') => {
+    if (item.display_language !== currentLanguage) return;
+    if (item.display_title) lines.push(`${indent}${isZh ? '显示为' : 'Displayed as'}: ${item.display_title}`);
+    if (item.display_description) {
+      const label = isZh ? (item.display_description_source === 'local' ? '本地摘要' : '中文简介') : 'Description';
+      lines.push(`${indent}${label}: ${item.display_description}`);
+    }
+  };
   if (preview.display_translation_used) {
     lines.push(
       `${isZh ? '界面说明' : 'UI description'}: ${
@@ -2760,7 +3086,7 @@ function formatImportPreview(preview) {
   } else if (preview.display_translation_requested) {
     lines.push(
       `${isZh ? '界面说明' : 'UI description'}: ${
-        isZh ? '翻译未生成，将显示原始说明' : 'Translation unavailable; the original metadata will be shown'
+        isZh ? '未生成 AI 译文，优先显示本地中文简介' : 'No AI translation. Chinese display will use local descriptions when available.'
       }`
     );
   }
@@ -2791,9 +3117,7 @@ function formatImportPreview(preview) {
       };
       const status = statuses[item.action] || statuses.install;
       lines.push(`• ${item.source_name}: ${status}`);
-      if (item.display_language === currentLanguage && item.display_title) {
-        lines.push(`  ${isZh ? '显示为' : 'Displayed as'}: ${item.display_title}`);
-      }
+      appendDisplay(item, '  ');
       const compatibilityIssues = Object.values(
         item.compatibility?.targets || {}
       ).filter(target => target.status !== 'ready');
@@ -2808,12 +3132,7 @@ function formatImportPreview(preview) {
       0,
       `${isZh ? '导入为' : 'Import as'}: ${preview.active_name}`
     );
-    if (preview.display_language === currentLanguage && preview.display_title) {
-      lines.push(
-        `${isZh ? '显示为' : 'Displayed as'}: ${preview.display_title}`,
-        `${isZh ? '说明' : 'Description'}: ${preview.display_description}`
-      );
-    }
+    appendDisplay(preview);
   }
   if (preview.kind !== 'collection' && preview.compatibility?.targets) {
     lines.push('', isZh ? '客户端兼容性（本地规则）：' : 'Client compatibility (local rules):');
@@ -2929,7 +3248,14 @@ function buildSyncReview(preview) {
       { value: preview.skill_summary?.delete || 0, label: isZh ? `移除 Skill（${summary.delete || 0} 个文件）` : `Remove Skills (${summary.delete || 0} files)`, tone: summary.delete ? 'warning' : '' },
       { value: (preview.scope_conflict_count || 0) + (preview.has_conflicts ? 1 : 0), label: isZh ? '冲突信号' : 'Conflict signals', tone: preview.has_conflicts ? 'danger' : '' }
     ],
-    sections: [...((preview.removed_skills || []).length ? [{
+    sections: [...((preview.shared_skills || []).length ? [{
+      title: isZh ? '共享主库内容（项目仅保存入口）' : 'Shared library (project entries only)',
+      items: [isZh ? '已自动识别文件量较大的 Skill，仅同步入口并注明主库位置；其他 Skill 完整同步。使用时需能访问主库。' : 'Large packages were detected automatically. Their entries record the source library location; other Skills are copied in full. The source library must remain accessible.', ...preview.shared_skills.flatMap(item => [
+        `${item.filename} · ${item.file_count} ${isZh ? '个源文件 →' : 'source files →'} ${item.project_file_count} ${isZh ? '个项目文件' : 'project files'}`,
+        `${isZh ? '完整内容位置' : 'Complete source'}: ${item.source_root}`,
+        `${isZh ? '版本' : 'Version'}: ${item.source_version}`
+      ])]
+    }] : []), ...((preview.removed_skills || []).length ? [{
       title: isZh ? '将卸载的 Skill' : 'Skills to unload',
       items: preview.removed_skills.map(item => `${item.filename} · ${item.file_count} ${isZh ? '个项目副本文件' : 'project copy files'}`)
     }] : []), {
@@ -3190,11 +3516,29 @@ async function handleUndoSync() {
       const project = projects.find(item => item.path === currentProjectPath);
       undoSyncBtn.disabled = !project?.can_undo_sync;
     }
-    lucide.createIcons();
+    refreshIcons(syncActionBar);
   }
 }
 
+function updateSearchControls() {
+  const clearBtn = document.getElementById('btn-clear-search');
+  const kbd = document.getElementById('search-kbd');
+  const hasQuery = Boolean(searchInput && searchInput.value.length > 0);
+  if (clearBtn) clearBtn.hidden = !hasQuery;
+  if (kbd) kbd.hidden = hasQuery;
+}
+
+function clearSkillSearch() {
+  if (!searchInput) return;
+  clearTimeout(searchRenderTimer);
+  searchInput.value = '';
+  updateSearchControls();
+  renderSkillsGrid();
+  searchInput.focus();
+}
+
 function handleSearch() {
+  updateSearchControls();
   clearTimeout(searchRenderTimer);
   searchRenderTimer = setTimeout(renderSkillsGrid, 120);
 }
@@ -3922,7 +4266,7 @@ function showToast(message, type = 'success', options = {}) {
     <span class="toast-message">${escapeHtml(message)}</span>
     ${options.actionLabel ? `<button type="button" class="toast-action">${escapeHtml(options.actionLabel)}</button>` : ''}`;
   toastContainer.appendChild(toast);
-  lucide.createIcons();
+  refreshIcons(toast);
   setTimeout(() => toast.classList.add('show'), 10);
   let removed = false;
   const removeToast = () => {
@@ -3970,8 +4314,9 @@ async function handleChangeSkillsDir() {
     showToast(locales[currentLanguage].toastPathUpdate, 'success');
     skillsDirPath.textContent = result.skills_dir;
     skillsDirPath.title = result.skills_dir;
-    await fetchSkills();
-    await fetchProjects();
+    hydratingProjectPath = null;
+    projectSelectionDirty = false;
+    await Promise.all([fetchSkills(), fetchProjects()]);
   } catch (e) {
     showToast((currentLanguage === 'zh' ? '更改全局技能库失败: ' : 'Failed to change skills directory: ') + e, 'error');
   }
@@ -3983,14 +4328,17 @@ async function handleRefreshSkills() {
     icon.classList.add('spinning');
   }
   try {
-    await fetchSkills({ throwOnError: true });
     if (currentProjectPath) {
-      await fetchProjects({ throwOnError: true });
-      
+      await Promise.all([
+        fetchSkills({ throwOnError: true }),
+        fetchProjects({ throwOnError: true }),
+      ]);
       const proj = projects.find(p => p.path === currentProjectPath);
       if (proj) {
         _loadProjectState(proj);
       }
+    } else {
+      await fetchSkills({ throwOnError: true });
     }
     showToast(locales[currentLanguage].toastRefreshSuccess, 'success');
   } catch (e) {
@@ -4015,13 +4363,49 @@ const settingsSkillsDir = document.getElementById('settings-skills-dir');
 const settingsScanDir = document.getElementById('settings-scan-dir');
 const settingsGlobalTargets = document.getElementById('settings-global-targets');
 
+function setActiveSettingsNav(sectionId) {
+  const navMap = {
+    'settings-section-general': 'settings-nav-general',
+    'settings-section-paths': 'settings-nav-paths',
+    'settings-section-targets': 'settings-nav-targets',
+    'settings-section-ai': 'settings-nav-ai',
+  };
+  const activeId = navMap[sectionId] || 'settings-nav-general';
+  document.querySelectorAll('.settings-section-nav button').forEach(btn => {
+    btn.classList.toggle('active', btn.id === activeId);
+  });
+}
+
+let settingsScrollLockUntil = 0;
+
 function scrollSettingsSection(sectionId) {
+  settingsScrollLockUntil = Date.now() + 600;
+  setActiveSettingsNav(sectionId);
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   document.getElementById(sectionId)?.scrollIntoView({
     behavior: reducedMotion ? 'auto' : 'smooth',
     block: 'start'
   });
 }
+
+settingsModal?.querySelector('.settings-body')?.addEventListener('scroll', event => {
+  if (Date.now() < settingsScrollLockUntil) return;
+  const container = event.currentTarget;
+  const sections = ['settings-section-general', 'settings-section-paths', 'settings-section-targets', 'settings-section-ai'];
+  let active = sections[0];
+  if (container.scrollTop + container.clientHeight >= container.scrollHeight - 8) {
+    active = sections[sections.length - 1];
+  } else {
+    const scrollTop = container.scrollTop + 40;
+    for (const id of sections) {
+      const el = document.getElementById(id);
+      if (el && el.offsetTop - container.offsetTop <= scrollTop) {
+        active = id;
+      }
+    }
+  }
+  setActiveSettingsNav(active);
+}, { passive: true });
 
 function syncGlobalTargetSettings() {
   settingsGlobalTargets?.querySelectorAll('.global-target-option').forEach(option => {
@@ -4087,11 +4471,12 @@ function openSettingsModal() {
   document.getElementById('settings-ai-display-translation').checked = aiDisplayTranslation;
   updateAIConfigurationIndicators();
 
+  setActiveSettingsNav('settings-section-general');
   const selectedLanguageChoice = document.querySelector(
     '[data-settings-choice="language"] .settings-choice.selected'
   );
   activateModal(settingsModal, selectedLanguageChoice);
-  lucide.createIcons();
+  refreshIcons(settingsModal);
 }
 
 function closeSettingsModal() {

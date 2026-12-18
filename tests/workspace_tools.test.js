@@ -18,9 +18,9 @@ test('skipping an item acknowledges its inspected version before marking it skip
   discard_skill_import:async token=>{calls.push(['discard',token]);return{ok:true};}
  }}}});
  for(const name of ['acknowledgeQueueItem','skipQueueItem'])vm.runInContext(extract(name),c);
- const item={filename:'lab1031-server.md',hash:'inspected-hash',status:'pending',selected:true,preview:{token:'preview'}};
+ const item={filename:'demo-server.md',hash:'inspected-hash',status:'pending',selected:true,preview:{token:'preview'}};
  await c.skipQueueItem(item);
- assert.deepEqual(calls,[['ack','lab1031-server.md','inspected-hash'],['discard','preview']]);
+ assert.deepEqual(calls,[['ack','demo-server.md','inspected-hash'],['discard','preview']]);
  assert.equal(item.status,'skipped');assert.equal(item.selected,false);assert.equal(item.preview,null);
 });
 test('failed skip remains visible and retryable',async()=>{
@@ -28,14 +28,14 @@ test('failed skip remains visible and retryable',async()=>{
   acknowledge_unregistered_skill:async()=>({error:'skill changed'})
  }}}});
  for(const name of ['acknowledgeQueueItem','skipQueueItem'])vm.runInContext(extract(name),c);
- const item={filename:'lab1031-server.md',hash:'old-hash',status:'pending',selected:true};
+ const item={filename:'demo-server.md',hash:'old-hash',status:'pending',selected:true};
  await c.skipQueueItem(item);
  assert.equal(item.status,'failed');assert.equal(item.error,'skill changed');
 });
 test('inspection queue renders a completed skip without another skip button',()=>{
  const body={children:[],replaceChildren(){this.children=[];},append(item){this.children.push(item);}};
  const footer={textContent:''};
- const c=vm.createContext({toolBusy:false,toolKind:'inspection',inspectionRunning:false,inspectionInspectButton:null,inspectionPauseButton:null,inspectionQueue:[{filename:'lab1031-server.md',status:'skipped',selected:false}],
+ const c=vm.createContext({toolBusy:false,toolKind:'inspection',inspectionRunning:false,inspectionInspectButton:null,inspectionPauseButton:null,inspectionQueue:[{filename:'demo-server.md',status:'skipped',selected:false}],
   toolBody:body,toolFooter:footer,uiText:a=>a,
   document:{createElement:tag=>({tag,children:[],setAttribute(){},append(...items){this.children.push(...items);}})},
   toolButton:(label,action,parent)=>{parent.append({tag:'button',label,action});}

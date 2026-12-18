@@ -47,6 +47,9 @@ def parse_markdown_metadata(file_path: str) -> dict:
                 " ",
                 frontmatter["description"],
             ).strip()
+        localized = frontmatter.get("description_zh") or frontmatter.get("description-zh")
+        if localized:
+            metadata["description_zh"] = " ".join(localized.split())
         return metadata
 
     lines = content.splitlines()

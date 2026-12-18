@@ -737,6 +737,7 @@ class AgentCatalogApiMixin:
                 },
                 source="runtime",
             )
+            self._queue_import_descriptions([target_name])
             return {
                 "ok": True,
                 "slug": slug,

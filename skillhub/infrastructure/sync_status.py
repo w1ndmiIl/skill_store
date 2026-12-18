@@ -13,6 +13,23 @@ SYNC_STATE_DIR = os.path.join(".agent", ".skill-hub")
 SYNC_MANIFEST_NAME = "manifest.json"
 SYNC_LAST_TRANSACTION_NAME = "last-transaction.json"
 
+def _walk_source_entries(src_dir: str, walk_cache: dict = None) -> list:
+    if walk_cache is not None:
+        key = os.path.normcase(os.path.abspath(src_dir))
+        cached = walk_cache.get(key)
+        if cached is not None:
+            return cached
+    entries = []
+    for root, _dirs, files in walk_skill_resources(src_dir):
+        for f in files:
+            src_file = os.path.join(root, f)
+            rel_path = os.path.relpath(src_file, src_dir)
+            entries.append((src_file, rel_path, f))
+    if walk_cache is not None:
+        walk_cache[key] = entries
+    return entries
+
+
 def check_dir_sync_status(
     src_dir: str,
     dst_root: str,
@@ -20,6 +37,7 @@ def check_dir_sync_status(
     md5_cache: dict = None,
     standard_skill: bool = False,
     ignored_relative_paths: set = None,
+    walk_cache: dict = None,
 ) -> str:
     """
     Check the synchronization status of a folder skill in a project.
@@ -42,39 +60,40 @@ def check_dir_sync_status(
         if standard_skill
         else dst_root
     )
+    if standard_skill and not os.path.isdir(destination_root):
+        return "unloaded"
     ignored = {
         normalize_relative_path(path).lower()
         for path in (ignored_relative_paths or set())
     }
-    for root, dirs, files in walk_skill_resources(src_dir):
-        for f in files:
-            src_file = os.path.join(root, f)
-            rel_path = os.path.relpath(src_file, src_dir)
-            if normalize_relative_path(rel_path).lower() in ignored:
-                continue
+    for src_file, rel_path, f in _walk_source_entries(src_dir, walk_cache):
+        if normalize_relative_path(rel_path).lower() in ignored:
+            continue
 
-            # Skip checking root README.md and AGENTS.md to avoid constant out-of-sync status
-            if not standard_skill and rel_path.lower() in ("readme.md", "agents.md"):
-                continue
+        # Skip checking root README.md and AGENTS.md to avoid constant out-of-sync status
+        if not standard_skill and rel_path.lower() in ("readme.md", "agents.md"):
+            continue
 
-            total_files += 1
-            dst_file = os.path.join(destination_root, rel_path)
+        total_files += 1
+        dst_file = os.path.join(destination_root, rel_path)
 
-            if os.path.exists(dst_file):
-                if get_file_md5(src_file, md5_cache) == get_file_md5(dst_file, md5_cache):
-                    matched_files += 1
-                elif (
-                    not standard_skill
-                    and skills_dir
-                    and _matches_standalone_skill(skills_dir, f, dst_file, md5_cache)
-                ):
-                    # The project file matches the standalone global skill version
-                    # (which takes precedence over the folder-bundled copy during sync).
-                    matched_files += 1
-                else:
-                    mismatched_files += 1
+        if os.path.exists(dst_file):
+            if get_file_md5(src_file, md5_cache) == get_file_md5(dst_file, md5_cache):
+                matched_files += 1
+            elif (
+                not standard_skill
+                and skills_dir
+                and _matches_standalone_skill(skills_dir, f, dst_file, md5_cache)
+            ):
+                # The project file matches the standalone global skill version
+                # (which takes precedence over the folder-bundled copy during sync).
+                matched_files += 1
             else:
-                missing_files += 1
+                return "out_of_sync"
+        else:
+            missing_files += 1
+        if matched_files > 0 and missing_files > 0:
+            return "out_of_sync"
 
     if total_files == 0:
         return "unloaded"

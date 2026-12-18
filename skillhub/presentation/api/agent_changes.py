@@ -172,6 +172,8 @@ class AgentChangesApiMixin:
             )
         except OSError:
             warning = "Skill 已保存，但辅助记忆未更新 / Skill saved; memory update failed"
+        if not resolved.get("exists"):
+            self._queue_import_descriptions([resolved["owner"]])
         return {
                 "ok": True,
                 "filename": filename,

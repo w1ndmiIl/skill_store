@@ -16,7 +16,7 @@ class SkillInspectionQueueTests(unittest.TestCase):
     def test_acknowledged_version_stays_out_of_queue_until_file_changes(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            skill = root / "lab1031-server.md"
+            skill = root / "demo-server.md"
             skill.write_text("original", encoding="utf-8")
             api = InspectionApi(root)
             self.assertEqual(api.scan_unregistered_skills()["skills"], [])

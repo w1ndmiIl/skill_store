@@ -35,6 +35,9 @@ AGENTS.md
 /docs/UI_FILTER_LAYOUT_*.md
 /docs/WORKSPACE_LAYOUT.md
 /.local/
+/.skill-backups/
+/.skill-downloads/
+/skillhub-check-*/
 
 # Local navigation shortcuts and generated deliverables
 /本地入口/

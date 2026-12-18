@@ -12,10 +12,10 @@ from skillhub.domain.naming import normalize_relative_path
 
 
 def get_file_md5(file_path: str, cache: dict = None) -> str:
-    if not os.path.exists(file_path) or os.path.isdir(file_path):
-        return ""
     if isinstance(cache, FileHashCache):
         return cache.md5(file_path)
+    if not os.path.exists(file_path) or os.path.isdir(file_path):
+        return ""
     cache_key = os.path.normcase(os.path.abspath(file_path))
     if cache is not None and cache_key in cache:
         return cache[cache_key]
@@ -37,19 +37,28 @@ class FileHashCache:
 
     def md5(self, path):
         key = os.path.normcase(os.path.abspath(path))
-        with self.lock:
+        try:
             before = os.stat(path)
-            signature = (before.st_mtime_ns, before.st_ctime_ns, before.st_size, before.st_ino)
+        except FileNotFoundError:
+            return ""
+        if not stat.S_ISREG(before.st_mode):
+            return ""
+        signature = (before.st_mtime_ns, before.st_ctime_ns, before.st_size, before.st_ino)
+        with self.lock:
             old = self.entries.get(key)
             if old and old[0] == signature:
                 return old[1]
-            digest = get_file_md5(path)
+        digest = get_file_md5(path)
+        try:
             after = os.stat(path)
-            if signature == (after.st_mtime_ns, after.st_ctime_ns, after.st_size, after.st_ino):
+        except FileNotFoundError:
+            return ""
+        if signature == (after.st_mtime_ns, after.st_ctime_ns, after.st_size, after.st_ino):
+            with self.lock:
                 if len(self.entries) >= 20000:
                     self.entries.clear()
                 self.entries[key] = (signature, digest)
-            return digest
+        return digest
 
 
 def get_bytes_md5(data: bytes) -> str:
@@ -155,7 +164,74 @@ def is_path_reparse_point(path: str) -> bool:
     return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
-def get_tree_sha256(path: str) -> str:
+class TreeHashCache:
+    """Stat-validated SHA-256 tree cache for read-only status/scan queries."""
+
+    def __init__(self):
+        self.entries = {}
+        self.lock = threading.RLock()
+
+    @staticmethod
+    def _tree_signature(path: str):
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        try:
+            if os.path.isfile(path):
+                st = os.stat(path)
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+                return (("file", st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino),)
+            if not os.path.isdir(path):
+                return None
+            signature = []
+            pending = [path]
+            while pending:
+                current = pending.pop()
+                subdirs = []
+                files = []
+                with os.scandir(current) as it:
+                    for entry in it:
+                        name = entry.name
+                        if entry.is_dir(follow_symlinks=True):
+                            if name != "__MACOSX":
+                                subdirs.append((name, entry.path))
+                        elif entry.is_file(follow_symlinks=True):
+                            files.append((name, entry))
+                subdirs.sort(key=lambda item: item[0])
+                files.sort(key=lambda item: item[0])
+                for _name, entry in files:
+                    st = entry.stat(follow_symlinks=False)
+                    if entry.is_symlink() or (getattr(st, "st_file_attributes", 0) & reparse_flag):
+                        st = os.stat(entry.path)
+                    relative = normalize_relative_path(os.path.relpath(entry.path, path))
+                    signature.append((relative, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
+                for _name, subpath in reversed(subdirs):
+                    pending.append(subpath)
+            return tuple(signature)
+        except OSError:
+            return None
+
+    def sha256(self, path: str) -> str:
+        key = os.path.normcase(os.path.abspath(path))
+        before = self._tree_signature(path)
+        if before is None:
+            return ""
+        with self.lock:
+            old = self.entries.get(key)
+            if old and old[0] == before:
+                return old[1]
+        digest = get_tree_sha256(path)
+        after = self._tree_signature(path)
+        if after == before:
+            with self.lock:
+                if len(self.entries) >= 5000:
+                    self.entries.clear()
+                self.entries[key] = (before, digest)
+        return digest
+
+
+def get_tree_sha256(path: str, cache=None) -> str:
+    if isinstance(cache, TreeHashCache):
+        return cache.sha256(path)
     digest = hashlib.sha256()
     if os.path.isfile(path):
         with open(path, "rb") as handle:

@@ -5,10 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SkillHub</title>
   <link rel="icon" type="image/png" href="app-icon.png">
-  <link rel="stylesheet" href="index.css?v=3.6.2-workspace">
+  <link rel="stylesheet" href="index.css?v=3.7.0-apple">
   <script src="lucide.min.js"></script>
   <script src="marked.min.js"></script>
   <link rel="stylesheet" href="workspace-tools.css">
+  <link rel="stylesheet" href="project-profile.css">
   <link rel="stylesheet" href="agent-workspace.css">
 </head>
 <body>
@@ -101,12 +102,16 @@
             </div>
           </div>
           <div class="toolbar-controls">
-            <button class="btn btn-secondary btn-icon" id="btn-refresh-skills" onclick="handleRefreshSkills()" title="刷新全局技能库" style="display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0;">
-              <i data-lucide="refresh-cw" style="width:13px;height:13px;"></i>
+            <button class="btn btn-secondary btn-icon refresh-icon-btn" id="btn-refresh-skills" onclick="handleRefreshSkills()" title="刷新全局技能库">
+              <i data-lucide="refresh-cw"></i>
             </button>
             <div class="search-box">
-              <i data-lucide="search" style="width:14px;height:14px;color:var(--text-tertiary);"></i>
+              <i data-lucide="search" style="width:14px;height:14px;color:var(--text-tertiary);flex-shrink:0;"></i>
               <input type="text" id="search-input" class="search-input" placeholder="搜索技能名称、标签…" oninput="handleSearch()">
+              <button type="button" id="btn-clear-search" class="search-clear-btn" onclick="clearSkillSearch()" title="清空搜索" aria-label="清空搜索" hidden>
+                <i data-lucide="x" aria-hidden="true"></i>
+              </button>
+              <kbd class="search-kbd" id="search-kbd">Ctrl K</kbd>
             </div>
           </div>
         </div>
@@ -439,7 +444,7 @@
         </button>
       </header>
       <nav class="settings-section-nav" aria-label="设置分区">
-        <button type="button" id="settings-nav-general" onclick="scrollSettingsSection('settings-section-general')">通用</button>
+        <button type="button" id="settings-nav-general" class="active" onclick="scrollSettingsSection('settings-section-general')">通用</button>
         <button type="button" id="settings-nav-paths" onclick="scrollSettingsSection('settings-section-paths')">路径</button>
         <button type="button" id="settings-nav-targets" onclick="scrollSettingsSection('settings-section-targets')">全局目标</button>
         <button type="button" id="settings-nav-ai" onclick="scrollSettingsSection('settings-section-ai')">AI</button>
@@ -628,7 +633,7 @@
             <div class="settings-field">
               <div class="settings-field-label">
                 <span id="settings-label-ai-display-translation">导入时生成双语说明</span>
-                <span class="settings-field-desc" id="settings-desc-ai-display-translation">仅将 Skill 标题和说明发送到已配置的 AI；翻译只用于界面显示，不修改 SKILL.md。</span>
+                <span class="settings-field-desc" id="settings-desc-ai-display-translation">开启后，手动或 Agent 导入及 AI 新建时，仅将标题和简介发送给已配置的 AI。关闭或翻译失败时，中文界面优先使用本地摘要。原文件保持不变。</span>
               </div>
               <label class="switch" title="双语界面说明">
                 <input type="checkbox" id="settings-ai-display-translation" aria-labelledby="settings-label-ai-display-translation">
@@ -869,37 +874,72 @@
 
   <!-- Custom Dialog Modal (Prompt/Confirm) -->
   <div id="dialog-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="dialog-title" aria-hidden="true" inert>
-    <div class="modal-container" style="max-width: 560px; height: auto; display: flex; flex-direction: column;">
-      <header class="modal-header" style="padding: 1.25rem 1.5rem;">
+    <div class="modal-container dialog-modal-container">
+      <header class="modal-header dialog-modal-header">
         <div class="modal-title-info">
           <span class="modal-emoji" id="dialog-emoji">💬</span>
           <h3 class="modal-title" id="dialog-title">提示</h3>
         </div>
-        <button class="btn btn-secondary btn-icon" onclick="closeDialogModal()" style="padding: 0.25rem; border-radius: 6px; width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;">
-          <i data-lucide="x" style="width:14px;height:14px;"></i>
+        <button class="btn btn-secondary btn-icon dialog-modal-close" onclick="closeDialogModal()" aria-label="关闭">
+          <i data-lucide="x"></i>
         </button>
       </header>
-      <div class="modal-body dialog-body" style="padding: 1.5rem; display: flex; flex-direction: column; gap: 1rem; overflow: visible;">
-        <p id="dialog-message" class="dialog-message" style="font-size: 0.9rem; color: var(--text-main); line-height: 1.5; margin: 0;"></p>
-        <div id="dialog-input-container" style="display: none; width: 100%;">
-          <input type="text" id="dialog-input" class="settings-input" style="width: 100%;" placeholder="">
+      <div class="modal-body dialog-body dialog-modal-body">
+        <p id="dialog-message" class="dialog-message"></p>
+        <div id="dialog-input-container" class="dialog-input-wrap">
+          <input type="text" id="dialog-input" class="settings-input" placeholder="">
         </div>
       </div>
-      <footer class="modal-header" style="border-top: 1px solid var(--border-color); border-bottom: none; justify-content: flex-end; gap: 0.75rem; padding: 1rem 1.5rem;">
-        <button class="btn btn-secondary" id="dialog-btn-secondary" style="display:none; padding: 0.5rem 1rem; font-size: 0.825rem; border-radius: 8px;">其他</button>
-        <button class="btn btn-secondary" onclick="closeDialogModal()" id="dialog-btn-cancel" style="padding: 0.5rem 1rem; font-size: 0.825rem; border-radius: 8px;">取消</button>
-        <button class="btn btn-primary" id="dialog-btn-confirm" style="padding: 0.5rem 1rem; font-size: 0.825rem; border-radius: 8px;">确定</button>
+      <footer class="modal-header dialog-modal-footer">
+        <button class="btn btn-secondary dialog-btn-secondary" id="dialog-btn-secondary">其他</button>
+        <button class="btn btn-secondary" onclick="closeDialogModal()" id="dialog-btn-cancel">取消</button>
+        <button class="btn btn-primary" id="dialog-btn-confirm">确定</button>
       </footer>
     </div>
   </div>
 
+  <div id="project-profile-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="profile-title" aria-hidden="true" inert>
+    <section class="modal-container profile-panel">
+      <header class="modal-header">
+        <span class="modal-title-icon"><i data-lucide="sliders-horizontal" aria-hidden="true"></i></span>
+        <div class="profile-heading">
+          <h3 class="modal-title" id="profile-title"></h3>
+          <small id="profile-path"></small>
+        </div>
+        <button type="button" class="btn btn-secondary modal-close-btn" id="profile-close"><i data-lucide="x" aria-hidden="true"></i></button>
+      </header>
+      <div class="profile-toolbar">
+        <div class="modal-tabs">
+          <button type="button" class="modal-tab active" id="profile-edit">
+            <i data-lucide="square-pen" aria-hidden="true"></i><span id="profile-edit-label"></span>
+          </button>
+          <button type="button" class="modal-tab" id="profile-preview">
+            <i data-lucide="eye" aria-hidden="true"></i><span id="profile-preview-label"></span>
+          </button>
+        </div>
+        <span id="profile-note"></span>
+      </div>
+      <div id="profile-fields"></div>
+      <div class="markdown-preview" id="profile-output" tabindex="0" hidden></div>
+      <footer class="profile-footer">
+        <span id="profile-status" role="status" aria-live="polite"></span>
+        <button type="button" class="btn btn-secondary" id="profile-reload" hidden>
+          <i data-lucide="rotate-ccw" aria-hidden="true"></i><span id="profile-reload-label"></span>
+        </button>
+        <button type="button" class="btn btn-primary" id="profile-save">
+          <i data-lucide="check" aria-hidden="true"></i><span id="profile-save-label"></span>
+        </button>
+      </footer>
+    </section>
+  </div>
   <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-relevant="additions"></div>
   <script src="agent-workspace.js"></script>
   <script src="session-controller.js"></script>
-  <script src="app.js?v=3.6.2-workspace"></script>
+  <script src="app.js?v=3.7.0-apple"></script>
   <script src="workspace-tools.js"></script>
   <script src="category-picker.js"></script>
   <script src="project-rules-editor.js"></script>
+  <script src="project-profile.js"></script>
   <script src="collection-editor.js"></script>
 </body>
 </html>

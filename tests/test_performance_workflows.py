@@ -116,6 +116,119 @@ class PerformanceWorkflowTests(unittest.TestCase):
         with mock.patch.object(self.api, "_collect_skills", side_effect=AssertionError("Unneeded scan")):
             self.assertEqual(self.api.get_projects(), [])
 
+    def test_tree_hash_cache_reuses_unchanged_trees_and_invalidates_on_edit(self):
+        from skillhub.infrastructure import filesystem
+        from skillhub.infrastructure.filesystem import TreeHashCache, get_tree_sha256
+
+        pkg = self.skills / "demo-pkg"
+        pkg.mkdir()
+        entry = pkg / "SKILL.md"
+        entry.write_text("# Demo\n", encoding="utf-8")
+        cache = TreeHashCache()
+        first = get_tree_sha256(str(pkg), cache)
+        self.assertEqual(first, get_tree_sha256(str(pkg)))
+        with mock.patch.object(filesystem, "get_tree_sha256", wraps=filesystem.get_tree_sha256) as raw_hash:
+            self.assertEqual(cache.sha256(str(pkg)), first)
+            raw_hash.assert_not_called()
+        entry.write_text("# Demo updated\n", encoding="utf-8")
+        updated = get_tree_sha256(str(pkg), cache)
+        self.assertNotEqual(updated, first)
+        self.assertEqual(updated, get_tree_sha256(str(pkg)))
+        (pkg / "extra.txt").write_text("more", encoding="utf-8")
+        self.assertEqual(get_tree_sha256(str(pkg), cache), get_tree_sha256(str(pkg)))
+
+    def test_get_skills_batches_global_target_availability_once_per_target(self):
+        api = Api.__new__(Api)
+        api.skills_dir = str(self.skills)
+        api.language = "en"
+        api.projects = []
+        api.global_skill_targets = ["codex"]
+        with (
+            mock.patch.object(api, "_load_skill_collections", return_value={"collections": []}),
+            mock.patch.object(api, "_load_display_localizations", return_value={}),
+            mock.patch.object(api, "_global_skill_target_dir", return_value=str(self.root / "missing-target")) as dir_lookup,
+        ):
+            skills = api.get_skills()
+        self.assertEqual(len(skills), 20)
+        self.assertLessEqual(dir_lookup.call_count, 9)
+
+    def test_collections_and_display_localizations_cache_hit_and_invalidation(self):
+        from skillhub.infrastructure import json_store
+        from skillhub.presentation.api import collections as collections_mod
+
+        api = Api.__new__(Api)
+        api.skills_dir = str(self.skills)
+        api.language = "en"
+        (self.skills / ".skill-hub").mkdir(exist_ok=True)
+        (self.skills / ".skill-hub" / "collections.json").write_text(
+            '{"version": 1, "collections": [{"id": "demo", "title": "Demo", "members": ["skill-0.md", "skill-1.md"], "enabled_members": ["skill-0.md"]}]}',
+            encoding="utf-8",
+        )
+        (self.skills / ".skill-hub" / "display-localizations.json").write_text(
+            '{"version": 1, "skills": {"skill-0.md": {"source_signature": "sig", "translations": {"en": {"title": "T0", "description": "D0"}}}}}',
+            encoding="utf-8",
+        )
+        with mock.patch.object(collections_mod, "load_json_file", wraps=collections_mod.load_json_file) as load_mock:
+            first_c = api._load_skill_collections()
+            second_c = api._load_skill_collections()
+            first_d = api._load_display_localizations()
+            second_d = api._load_display_localizations()
+        self.assertEqual(first_c, second_c)
+        self.assertEqual(first_d, second_d)
+        # First pass loads collections.json, catalog.json, display-localizations.json (3 calls); second pass hits cache (0 calls).
+        self.assertEqual(load_mock.call_count, 3)
+
+        # Mutate returned copy and verify cache isolation + invalidation on disk write.
+        second_c["collections"][0]["title"] = "Mutated"
+        self.assertEqual(api._load_skill_collections()["collections"][0]["title"], "Demo")
+        api._persist_display_localizations({"skill-1.md": {"source_signature": "s1", "translations": {"en": {"title": "T1", "description": "D1"}}}})
+        self.assertIn("skill-1.md", api._load_display_localizations()["skills"])
+
+    def test_check_dir_sync_status_early_exit_and_walk_cache(self):
+        from skillhub.infrastructure import sync_status
+
+        pkg = self.skills / "big-pkg"
+        pkg.mkdir()
+        (pkg / "SKILL.md").write_text("# Big\n", encoding="utf-8")
+        (pkg / "a.txt").write_text("alpha", encoding="utf-8")
+        (pkg / "b.txt").write_text("beta", encoding="utf-8")
+        dst = self.project / ".agent" / "skills" / "big-pkg"
+        dst.mkdir(parents=True)
+        (dst / "SKILL.md").write_text("# Changed\n", encoding="utf-8")
+        (dst / "a.txt").write_text("alpha", encoding="utf-8")
+        (dst / "b.txt").write_text("beta", encoding="utf-8")
+
+        walk_cache = {}
+        with mock.patch.object(sync_status, "get_file_md5", wraps=sync_status.get_file_md5) as md5_mock:
+            status = sync_status.check_dir_sync_status(str(pkg), str(self.project), standard_skill=True, walk_cache=walk_cache)
+        self.assertEqual(status, "out_of_sync")
+        # SKILL.md is sorted first and mismatches, so early exit stops after 1 file pair (2 md5 calls).
+        self.assertEqual(md5_mock.call_count, 2)
+        with mock.patch.object(sync_status, "walk_skill_resources", side_effect=AssertionError("walk_cache missed")):
+            self.assertEqual(
+                sync_status.check_dir_sync_status(str(pkg), str(self.project), standard_skill=True, walk_cache=walk_cache),
+                "out_of_sync",
+            )
+
+    def test_parallel_collect_projects_preserves_order(self):
+        third = self.root / "third"
+        third.mkdir()
+        self.api.projects.append({"name": "third", "path": str(third)})
+        results = self.api.get_projects()
+        self.assertEqual([item["name"] for item in results], ["project", "other", "third"])
+
+    def test_file_hash_cache_concurrent_reads_and_invalidation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from skillhub.infrastructure.filesystem import FileHashCache
+
+        target = self.skills / "skill-0.md"
+        cache = FileHashCache()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            hashes = list(pool.map(lambda _i: cache.md5(str(target)), range(16)))
+        self.assertEqual(len(set(hashes)), 1)
+        target.write_text("# Updated\n", encoding="utf-8")
+        self.assertNotEqual(cache.md5(str(target)), hashes[0])
+
 
 if __name__ == "__main__":
     unittest.main()

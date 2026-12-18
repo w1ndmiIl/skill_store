@@ -9,7 +9,8 @@ import threading
 import time
 import uuid
 import requests
-from skillhub.infrastructure.filesystem import safe_real_child_path, atomic_write_bytes, atomic_write_text
+from skillhub.domain.project_profile import merge_profile, read_profile
+from skillhub.infrastructure.filesystem import safe_real_child_path, atomic_write_bytes
 from skillhub.infrastructure.json_store import file_lock
 from skillhub.settings import USER_DATA_DIR
 
@@ -54,14 +55,59 @@ class ProjectRulesEditorApiMixin:
                 if expected_version != before["version"]:
                     return {"error": "文件已被修改，请先重新载入或比较 / File changed externally", "conflict": True, "current": before}
                 registered, target = self._rules_target(project_path)
+                data = content.encode("utf-8")
                 if before["exists"]:
                     backup_id = hashlib.sha256(os.path.normcase(os.path.realpath(registered)).encode()).hexdigest()
                     with open(target, "rb") as handle:
-                        atomic_write_bytes(os.path.join(USER_DATA_DIR, "project-rules-backups", backup_id + ".md"), handle.read())
-                atomic_write_text(target, content)
+                        previous = handle.read()
+                    if hashlib.sha256(previous).hexdigest() != expected_version:
+                        return {"error": "File changed externally", "conflict": True, "current": self._rules_snapshot(project_path)}
+                    if previous.startswith(b"\xef\xbb\xbf"):
+                        data = b"\xef\xbb\xbf" + data
+                    if len(data) > 1_000_000:
+                        return {"error": "AGENTS.md exceeds 1 MB"}
+                    atomic_write_bytes(os.path.join(USER_DATA_DIR, "project-rules-backups", backup_id + ".md"), previous)
+                atomic_write_bytes(target, data)
                 return {"ok": True, **self._rules_snapshot(project_path)}
         except (OSError, ValueError) as error:
             return {"error": str(error)}
+
+    def get_project_profile(self, project_path):
+        try:
+            with file_lock(project_path):
+                snapshot = self._rules_snapshot(project_path)
+                profile = read_profile(snapshot["content"])
+                return {
+                    "version": snapshot["version"], "fields": profile["fields"],
+                    "has_manual": profile["has_manual"], "status": profile["status"],
+                }
+        except (OSError, ValueError) as error:
+            return {"error": str(error)}
+
+    def preview_project_profile(self, project_path, fields, expected_version):
+        try:
+            with file_lock(project_path):
+                snapshot = self._rules_snapshot(project_path)
+                if expected_version != snapshot["version"]:
+                    return {"conflict": True, "error": "AGENTS.md 已变化，请重新载入 / File changed; reload first"}
+                content = merge_profile(snapshot["content"], fields, self.language)
+                if len(content.encode("utf-8")) > 1_000_000:
+                    return {"error": "AGENTS.md exceeds 1 MB"}
+                return {"content": content, "changed": content != snapshot["content"]}
+        except (OSError, ValueError) as error:
+            return {"error": str(error)}
+
+    def save_project_profile(self, project_path, fields, expected_version):
+        """Explicit form submission uses the same file lock, backup and CAS as the editor."""
+        with file_lock(project_path):
+            preview = self.preview_project_profile(project_path, fields, expected_version)
+            if preview.get("error"):
+                return preview
+            if preview["changed"]:
+                saved = self.save_project_rules(project_path, preview["content"], expected_version)
+                if saved.get("error"):
+                    return saved
+            return self.get_project_profile(project_path)
 
     def authorize_project_rules_ai(self, project_path, content, instruction, expected_version):
         """UI-only grant. Not registered as an Agent tool and never called by auto import."""

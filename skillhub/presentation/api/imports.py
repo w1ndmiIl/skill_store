@@ -8,11 +8,13 @@ import uuid
 
 import webview
 
+from skillhub.domain.display_summary import apply_local_summary
 from skillhub.domain.imports import (
     SKILL_IMPORT_AI_COLLECTION_MAX_ITEMS,
     SKILL_IMPORT_MAX_TOTAL_BYTES,
 )
 from skillhub.domain.naming import normalize_relative_path
+from skillhub.infrastructure.display_sources import prefer_package_description
 from skillhub.infrastructure.filesystem import (
     atomic_copy_file,
     atomic_write_json,
@@ -28,6 +30,26 @@ from .import_commit import ImportCommitApiMixin
 
 class ImportsApiMixin(ImportCommitApiMixin):
     """Provide hash-bound import previews and transactional apply operations."""
+
+    def _preview_local_descriptions(self, result):
+        """Use the same read-only display fallback as the library, never as a translation."""
+        if self.language != "zh":
+            return
+        is_collection = result["kind"] == "collection"
+        kind = "standard" if is_collection else result["kind"]
+        for item in result["collection_items"] if is_collection else [result]:
+            if item.get("action") == "duplicate" or item.get("display_localization"):
+                continue
+            metadata = self._import_entry_metadata(item["adapted_path"], kind)
+            apply_local_summary(metadata)
+            if kind == "standard":
+                prefer_package_description(metadata, item["adapted_path"])
+            if metadata.get("display_description"):
+                item.update({
+                    "display_language": "zh",
+                    "display_description": metadata["display_description"],
+                    "display_description_source": metadata["display_description_source"],
+                })
 
     def preview_skill_import(self, source_path: str, replace_active_name="") -> dict:
         """Stage and analyze locally, then optionally apply configured AI optimization."""
@@ -299,6 +321,7 @@ class ImportsApiMixin(ImportCommitApiMixin):
                                 "Display translation failed",
                             )
                         )
+            self._preview_local_descriptions(result)
             display_translation_error = "; ".join(display_translation_errors)
             if ai_requested and ai_error:
                 result["findings"].append({
@@ -318,12 +341,12 @@ class ImportsApiMixin(ImportCommitApiMixin):
                     "code": "display_translation_fallback",
                     "path": "",
                     "message_en": (
-                        "Bilingual display metadata was not generated; "
-                        f"the original title and description remain visible. "
+                        "Some bilingual display metadata could not be generated. "
+                        "The Chinese UI uses local summaries when needed. "
                         f"{display_translation_error}"
                     ),
                     "message_zh": (
-                        "未生成双语界面说明，界面将继续显示原始标题和说明。"
+                        "部分双语说明未生成，缺少中文简介时会显示本地摘要。"
                         f"{display_translation_error}"
                     ),
                 })
@@ -354,6 +377,7 @@ class ImportsApiMixin(ImportCommitApiMixin):
                 "display_localization": result.get("display_localization", {}),
                 "display_title": result.get("display_title", ""),
                 "display_description": result.get("display_description", ""),
+                "display_description_source": result.get("display_description_source", ""),
                 "display_language": result.get("display_language", ""),
                 "replace_existing": replace_active_name,
                 "has_high_risk": any(
@@ -401,6 +425,7 @@ class ImportsApiMixin(ImportCommitApiMixin):
                                 "display_description",
                                 "",
                             ),
+                            "display_description_source": item.get("display_description_source", ""),
                             "display_language": item.get(
                                 "display_language",
                                 "",
