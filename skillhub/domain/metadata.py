@@ -3,7 +3,7 @@
 import os
 import re
 
-from .frontmatter import get_markdown_frontmatter_category, split_markdown_frontmatter
+from .frontmatter import split_display_frontmatter
 
 
 def clean_frontmatter_value(value: str, fallback: str = "") -> str:
@@ -42,7 +42,7 @@ def markdown_title_and_description(
 
 def infer_skill_metadata(content: str, filename: str, language: str = "zh") -> dict:
     """Infer conservative display metadata without requiring an AI service."""
-    frontmatter, body = split_markdown_frontmatter(content)
+    frontmatter, body = split_display_frontmatter(content)
     fallback_title = os.path.splitext(os.path.basename(filename))[0]
     body_title, body_description = markdown_title_and_description(
         body, fallback_title, language
@@ -80,7 +80,7 @@ def infer_skill_metadata(content: str, filename: str, language: str = "zh") -> d
     return {
         "title": clean_frontmatter_value(title, fallback_title),
         "emoji": clean_frontmatter_value(frontmatter.get("emoji"), emoji),
-        "category": clean_frontmatter_value(get_markdown_frontmatter_category(content), category),
+        "category": clean_frontmatter_value(frontmatter.get("category"), category),
         "tags": tags[:6],
         "description": clean_frontmatter_value(description),
         "body": body,

@@ -298,7 +298,7 @@ class AgentRemoteApiMixin:
         os.makedirs(staged_download, exist_ok=False)
         try:
             atomic_write_bytes(archive_path, archive_bytes)
-            self._safe_extract_repository_skill_collection_zip(
+            extracted = self._safe_extract_repository_skill_collection_zip(
                 archive_path,
                 collection_path,
             )
@@ -337,6 +337,7 @@ class AgentRemoteApiMixin:
             manifest.get("active_names", []),
         )
         manifest["remote_source"] = {
+            "skill_roots": extracted["skill_roots"],
             "repository": repository,
             "ref": reference,
             "archive_url": archive_url,
@@ -484,6 +485,7 @@ class AgentRemoteApiMixin:
                 source="runtime",
             )
             self._queue_import_descriptions([manifest["install_name"]])
+            self._track_github_installs(manifest, {manifest["install_name"]: manifest["skill_path"]}, single=True)
             return {
                 "ok": True,
                 "install_name": manifest["install_name"],
@@ -550,6 +552,12 @@ class AgentRemoteApiMixin:
             ),
         )
         if result.get("ok"):
+            roots = remote_source.get("skill_roots", {})
+            self._track_github_installs(remote_source, {
+                row["active_name"]: roots[row["source_name"]]
+                for row in manifest.get("collection_items", [])
+                if row.get("active_name") in result.get("filenames", []) and row.get("source_name") in roots
+            })
             self._agent_memory.remember(
                 "decision",
                 (

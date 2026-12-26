@@ -6,9 +6,8 @@ import stat
 def _entry_is_reparse_point(entry) -> bool:
     if entry.is_symlink():
         return True
-    is_junction = getattr(os.path, "isjunction", None)
-    if is_junction and is_junction(entry.path):
-        return True
+    # DirEntry exposes Windows reparse attributes from the directory listing,
+    # including junctions. Avoid a new path lookup for every resource.
     try:
         attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
     except OSError:

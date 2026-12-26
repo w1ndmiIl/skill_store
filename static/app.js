@@ -73,7 +73,7 @@ let editorClosePending = false;
 let editorViewId = 0;
 let reviewResolve = null;
 let draggedProjectPath = null;
-let projectOrderSaving = false;
+let projectListSaving = false;
 
 // DOM cache
 const projectList = document.getElementById('project-list');
@@ -212,6 +212,9 @@ function trapModalFocus(event, modal) {
 }
 
 document.addEventListener('keydown', event => {
+  // Let an open select handle its first Escape/Tab before the surrounding dialog.
+  if ((event.key === 'Escape' || event.key === 'Tab') && event.target?.closest?.('select') &&
+      CSS.supports('selector(select:open)') && event.target.closest('select:open')) return;
   const categoryPopup=document.getElementById('skill-category-popup');
   if(categoryPopup && event.key==='Escape'){
     event.preventDefault();event.stopPropagation();closeSkillCategoryPicker();return;
@@ -247,6 +250,7 @@ document.addEventListener('keydown', event => {
         'project-rules-editor': closeProjectRulesEditor,
         'project-profile-modal': () => projectProfile.close(),
         'workspace-tool-modal': closeWorkspaceTool,
+        'skill-updates-modal': () => skillUpdates.close(),
         'collection-modal': closeCollectionModal,
         'collection-editor': closeCollectionEditor,
         'global-target-modal': closeGlobalTargetModal,
@@ -440,7 +444,7 @@ const locales = {
     defaultDesc: '此技能暂无详细描述信息。',
     agentSessionList: '会话列表',
     agentEmptyTitle: '给 SkillOps Agent 一个目标',
-    agentEmptyDescription: 'Agent 会自主选择检查、检索和草案工具；写入前始终等待你的批准。',
+    agentEmptyDescription: '安装、修改 Skill 和同步项目需要批准。开启关键约定后，Agent 可在任务完成时维护你明确的长期规约。',
     agentSuggestionReview: '生成代码审查规范',
     agentSuggestionReviewNote: '从技术栈和风险点开始',
     agentSuggestionAudit: '检查现有 Skill',
@@ -610,7 +614,7 @@ const locales = {
     defaultDesc: 'No detailed description available for this skill.',
     agentSessionList: 'Sessions',
     agentEmptyTitle: 'Give SkillOps Agent a goal',
-    agentEmptyDescription: 'The agent chooses inspection, research, and drafting tools; writes always wait for your approval.',
+    agentEmptyDescription: 'Skill installs, edits and syncs require approval. When enabled, the agent can record lasting project conventions you confirm.',
     agentSuggestionReview: 'Create review guidance',
     agentSuggestionReviewNote: 'Start from the stack and risks',
     agentSuggestionAudit: 'Audit existing Skills',
@@ -760,7 +764,8 @@ async function init() {
     fetchProjects(),
   ]);
   refreshIcons();
-  checkForUnregisteredSkills();
+  await checkForUnregisteredSkills();
+  void skillUpdates.start();
 }
 
 async function fetchConfig() {
@@ -780,6 +785,7 @@ async function fetchConfig() {
     apiKeyHint = config.api_key_hint || '';
     aiImportOptimization = Boolean(config.ai_import_optimization);
     aiDisplayTranslation = Boolean(config.ai_display_translation);
+    skillUpdates.configure(config);
     globalSkillTargets = Array.isArray(config.global_skill_targets)
       ? config.global_skill_targets
       : ['codex'];
@@ -804,16 +810,55 @@ function applyTheme(theme) {
   }
 }
 
+function translateLibraryControls(lang, t) {
+  const zh = lang === 'zh';
+  document.documentElement.lang = zh ? 'zh-CN' : 'en';
+  document.querySelector('.config-label').textContent = t.statTotal;
+  document.querySelector('.btn-config').title = zh ? '更改全局技能库路径' : 'Change library folder';
+  document.querySelector('#skill-detail-edit span').textContent = zh ? '编辑源码' : 'Edit source';
+  document.querySelector('#skill-detail-delete span').textContent = zh ? '移至回收站' : 'Move to trash';
+  document.getElementById('collection-modal-close').textContent = t.viewModalClose;
+  document.getElementById('markdown-textarea').placeholder = zh ? '# 输入技能内容…' : '# Write skill instructions…';
+
+  const labels = {
+    '.primary-nav': zh ? '主导航' : 'Main navigation',
+    '#skill-detail-close': zh ? '关闭详情' : 'Close details',
+    '#editor-modal .modal-close-btn': zh ? '关闭编辑器' : 'Close editor',
+    '.editor-source-tabs': zh ? 'Skill 包文件' : 'Skill package files',
+    '#editor-modal .modal-tabs': zh ? '编辑器视图' : 'Editor view',
+    '.editor-mode-switch': zh ? 'OpenAI 元数据编辑模式' : 'OpenAI metadata editor mode',
+    '.collection-header-actions .btn-icon': zh ? '关闭集合' : 'Close collection',
+    '.collection-editor-header .btn-icon': zh ? '关闭集合编辑器' : 'Close collection editor',
+    '#review-modal .modal-close-btn': zh ? '关闭审阅' : 'Close review',
+    '.dialog-modal-close': t.viewModalClose,
+  };
+  for (const [selector, label] of Object.entries(labels)) {
+    document.querySelector(selector).setAttribute('aria-label', label);
+  }
+  document.querySelectorAll('.modal-close-btn[title]').forEach(button => {
+    button.title = t.viewModalClose;
+    button.setAttribute('aria-label', t.viewModalClose);
+  });
+  document.querySelectorAll('.settings-folder-btn').forEach(button => {
+    button.title = button.id === 'settings-toggle-key'
+      ? (zh ? '显示或隐藏密钥' : 'Show or hide API key')
+      : (zh ? '选择文件夹' : 'Choose folder');
+  });
+}
+
 function applyLanguage(lang) {
   currentLanguage = lang;
   if(typeof refreshWorkspaceLabels === "function")refreshWorkspaceLabels();
+  if (typeof skillUpdates !== 'undefined') skillUpdates.translate();
   const t = locales[lang];
-  
+  translateLibraryControls(lang, t);
+
   // Sidebar
   document.querySelector('.brand-title h1').textContent = t.sidebarTitle;
   document.querySelector('.brand-title p').textContent = t.sidebarSub;
   const addProjectButton = document.getElementById('btn-add-project');
-  addProjectButton.title = t.btnAssociate;
+  addProjectButton.title = lang === 'zh' ? '关联项目，并在 AGENTS.md 加入关键约定维护说明'
+    : 'Link a project and add convention guidance to AGENTS.md';
   addProjectButton.setAttribute('aria-label', t.btnAssociate);
   document.getElementById('btn-new-skill').innerHTML = `<i data-lucide="plus"></i> ${lang === 'zh' ? '新建 Skill' : 'New Skill'}`;
   document.getElementById('btn-import-skill').innerHTML = `<i data-lucide="download"></i> ${lang === 'zh' ? '导入' : 'Import'}`;
@@ -976,12 +1021,14 @@ function applyLanguage(lang) {
 
 async function fetchSkills({ throwOnError = false } = {}) {
   const request = fetchSkills.requestId = (fetchSkills.requestId || 0) + 1;
+  fetchSkills.inFlight = true;
   const library = typeof skillsDirPath === 'undefined' ? '' : skillsDirPath.textContent;
   try {
     const result = await window.pywebview.api.get_skills();
     if (request !== fetchSkills.requestId || (typeof skillsDirPath !== 'undefined' && library !== skillsDirPath.textContent)) return false;
     if (!Array.isArray(result)) throw new Error(result?.error || 'Invalid skill list');
     skills = result;
+    if (typeof skillOrigins !== 'undefined') skillOrigins.translate();
     if (typeof initialSkillsLoaded !== 'undefined') initialSkillsLoaded = true;
     renderCategoryFilterBar();
     renderSkillsGrid();
@@ -998,6 +1045,8 @@ async function fetchSkills({ throwOnError = false } = {}) {
     if (throwOnError) throw e;
     showToast(locales[currentLanguage].toastLoadFail + e, 'error');
     return false;
+  } finally {
+    if (request === fetchSkills.requestId) fetchSkills.inFlight = false;
   }
 }
 
@@ -1029,6 +1078,7 @@ async function completeImportDescriptions(library) {
 }
 
 async function fetchProjects({ throwOnError = false, projectPath = '' } = {}) {
+  const originalList = projects;
   const request = projectPath
     ? (fetchProjects.singleRequestId = (fetchProjects.singleRequestId || 0) + 1)
     : (fetchProjects.requestId = (fetchProjects.requestId || 0) + 1);
@@ -1038,6 +1088,7 @@ async function fetchProjects({ throwOnError = false, projectPath = '' } = {}) {
     const activeRequest = projectPath ? fetchProjects.singleRequestId : fetchProjects.requestId;
     if (request !== activeRequest || (typeof skillsDirPath !== 'undefined' && library !== skillsDirPath.textContent)) return false;
     if (projectPath) {
+      if (!projects.some(item => item.path === projectPath)) return false;
       if (!result || typeof result !== 'object' || result.path !== projectPath || (result.error && !('skills_status' in result))) {
         throw new Error(result?.error || 'Invalid project');
       }
@@ -1058,12 +1109,20 @@ async function fetchProjects({ throwOnError = false, projectPath = '' } = {}) {
       renderProjectsList(); updateStatistics(); return true;
     }
     if (!Array.isArray(result)) throw new Error(result?.error || 'Invalid project list');
-    projects = result;
+    // A scan already in flight may predate a link, unlink or single-project read.
+    // Keep its useful counts only for rows which still belong to this snapshot.
+    if (originalList === projects) {
+      projects = result;
+    } else {
+      const unchanged = new Set(originalList);
+      const scanned = new Map(result.map(item => [item.path, item]));
+      projects = projects.map(item => (unchanged.has(item) && scanned.get(item.path)) || item);
+    }
     if (typeof currentProjectPath !== 'undefined' && currentProjectPath) {
       const activeProj = projects.find(p => p.path === currentProjectPath);
       const wasHydrating = typeof hydratingProjectPath !== 'undefined' && hydratingProjectPath === currentProjectPath;
       const isDirty = typeof projectSelectionDirty !== 'undefined' && projectSelectionDirty;
-      if (activeProj && (wasHydrating || !isDirty)) {
+      if (activeProj && result.includes(activeProj) && (wasHydrating || !isDirty)) {
         if (wasHydrating) {
           hydratingProjectPath = null;
           if (activeProj.error) showToast(currentLanguage === 'zh' ? `项目路径无法访问: ${activeProj.error}` : `Project path inaccessible: ${activeProj.error}`, 'warning');
@@ -1079,7 +1138,7 @@ async function fetchProjects({ throwOnError = false, projectPath = '' } = {}) {
     return true;
   } catch (e) {
     const activeRequest = projectPath ? fetchProjects.singleRequestId : fetchProjects.requestId;
-    if (request !== activeRequest) return false;
+    if (request !== activeRequest || (projectPath && !projects.some(p => p.path === projectPath))) return false;
     if (
       projectPath
       && typeof hydratingProjectPath !== 'undefined'
@@ -1165,10 +1224,9 @@ async function refreshPendingSyncSummary() {
   pendingSyncInFlight = true;
   pendingSyncQueued = false;
   try {
-    const preview = await window.pywebview.api.preview_sync(
-      projectPath,
-      Array.from(enabledSkills)
-    );
+    const api = window.pywebview.api;
+    const method = typeof api.preview_sync_summary === 'function' ? 'preview_sync_summary' : 'preview_sync';
+    const preview = await api[method](projectPath, Array.from(enabledSkills));
     if (requestId !== pendingSyncRequestId || projectPath !== currentProjectPath) return;
     pendingSyncSummary = preview && !preview.error
       ? {...preview.summary, removed_skill_count: preview.skill_summary?.delete || 0} : null;
@@ -1258,8 +1316,16 @@ function clearProjectDragState() {
   });
 }
 
+function setProjectListSaving(saving) {
+  projectListSaving = saving;
+  const add = document.getElementById('btn-add-project');
+  if (add) add.disabled = saving;
+  projectList.querySelectorAll('.project-drag-handle, .delete-project-btn, .sidebar-empty-state button')
+    .forEach(button => { button.disabled = saving; });
+}
+
 async function reorderProject(sourcePath, targetPath, after = false) {
-  if (projectOrderSaving || sourcePath === targetPath) return;
+  if (projectListSaving || sourcePath === targetPath) return;
   const source = projects.find(item => item.path === sourcePath);
   if (!source || !projects.some(item => item.path === targetPath)) return;
   const reordered = projects.filter(item => item.path !== sourcePath);
@@ -1267,8 +1333,7 @@ async function reorderProject(sourcePath, targetPath, after = false) {
   reordered.splice(position, 0, source);
   if (reordered.every((item, index) => item.path === projects[index].path)) return;
   fetchProjects.requestId = (fetchProjects.requestId || 0) + 1;
-  projectOrderSaving = true;
-  renderProjectsList();
+  setProjectListSaving(true);
   try {
     const result = await window.pywebview.api.reorder_projects(reordered.map(item => item.path));
     if (!result?.ok) throw new Error(result?.error || 'Project order was not saved');
@@ -1279,17 +1344,17 @@ async function reorderProject(sourcePath, targetPath, after = false) {
   } catch (error) {
     showToast((currentLanguage === 'zh' ? '排序保存失败：' : 'Could not save project order: ') + error.message, 'error');
   } finally {
-    projectOrderSaving = false;
+    setProjectListSaving(false);
     renderProjectsList();
   }
 }
 
 function attachProjectDragEvents(item, project) {
   const handle = item.querySelector('.project-drag-handle');
-  handle.disabled = projectOrderSaving;
+  handle.disabled = projectListSaving;
   handle.addEventListener('click', event => event.stopPropagation());
   handle.addEventListener('dragstart', event => {
-    if (projectOrderSaving) { event.preventDefault(); return; }
+    if (projectListSaving) { event.preventDefault(); return; }
     draggedProjectPath = project.path;
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData('text/plain', project.path);
@@ -1304,7 +1369,7 @@ function attachProjectDragEvents(item, project) {
     if (target) void reorderProject(project.path, target.path, offset > 0);
   });
   item.addEventListener('dragover', event => {
-    if (!draggedProjectPath || draggedProjectPath === project.path || projectOrderSaving) return;
+    if (!draggedProjectPath || draggedProjectPath === project.path || projectListSaving) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'move';
     const after = event.clientY > item.getBoundingClientRect().top + item.offsetHeight / 2;
@@ -1315,7 +1380,7 @@ function attachProjectDragEvents(item, project) {
     if (!item.contains(event.relatedTarget)) item.classList.remove('drop-before', 'drop-after');
   });
   item.addEventListener('drop', event => {
-    if (!draggedProjectPath || projectOrderSaving) return;
+    if (!draggedProjectPath || projectListSaving) return;
     event.preventDefault();
     const source = draggedProjectPath;
     const after = item.classList.contains('drop-after');
@@ -1326,12 +1391,13 @@ function attachProjectDragEvents(item, project) {
 
 function renderProjectsList() {
   updateWorkspaceMode();
+  const scrollTop = projectList.scrollTop;
   projectList.innerHTML = '';
   if (projects.length === 0) {
     projectList.innerHTML = `
       <div class="sidebar-empty-state">
         <p>${locales[currentLanguage].emptyProjects}</p>
-        <button type="button" onclick="handlePickProject()">${currentLanguage === 'zh' ? '关联第一个项目' : 'Link your first project'}</button>
+        <button type="button" onclick="handlePickProject()" ${projectListSaving ? 'disabled' : ''}>${currentLanguage === 'zh' ? '关联第一个项目' : 'Link your first project'}</button>
       </div>`;
     return;
   }
@@ -1339,7 +1405,7 @@ function renderProjectsList() {
     const item = document.createElement('div');
     item.className = `project-item ${proj.path === currentProjectPath ? 'active' : ''}`;
     const errorBadge = proj.error
-      ? `<span style="font-size:0.65rem;color:#d1242f;font-weight:600;">⚠️ ${currentLanguage === 'zh' ? '路径无效' : 'Invalid Path'}</span>`
+      ? `<span style="font-size:0.65rem;color:var(--rose);font-weight:600;">⚠️ ${currentLanguage === 'zh' ? '路径无效' : 'Invalid Path'}</span>`
       : '';
     const mountedCount = (!proj.error && proj.skills_status)
       ? Object.values(proj.skills_status).filter(s => s === 'synced' || s === 'out_of_sync').length
@@ -1347,22 +1413,23 @@ function renderProjectsList() {
     const countBadge = mountedCount > 0
       ? `<span class="project-mounted-badge" title="${escapeHtml(currentLanguage === 'zh' ? `已装载 ${mountedCount} 个 Skill` : `${mountedCount} Skills loaded`)}">${mountedCount}</span>`
       : '';
-    const encodedPath = encodeURIComponent(proj.path);
-    const escapedPath = proj.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     item.innerHTML = `
       <button type="button" class="project-drag-handle" draggable="true" aria-label="${escapeHtml(currentLanguage === 'zh' ? `拖动排序 ${proj.name}，也可按 Alt 加上下方向键` : `Reorder ${proj.name}; drag or press Alt and arrow keys`)}" title="${currentLanguage === 'zh' ? '拖动排序 · Alt + ↑ / ↓' : 'Drag to reorder · Alt + ↑ / ↓'}"><i data-lucide="grip-vertical" aria-hidden="true"></i></button>
-      <button type="button" class="project-details" onclick="handleSelectProject(decodeURIComponent('${encodedPath}'))" aria-label="${escapeHtml(currentLanguage === 'zh' ? `打开项目 ${proj.name}` : `Open project ${proj.name}`)}">
+      <button type="button" class="project-details" aria-label="${escapeHtml(currentLanguage === 'zh' ? `打开项目 ${proj.name}` : `Open project ${proj.name}`)}">
         <span class="project-name-row"><span class="project-name">${escapeHtml(proj.name)}</span>${countBadge}</span>
         <span class="project-path">${escapeHtml(proj.path)}</span>
         ${errorBadge}
       </button>
-      <button class="delete-project-btn btn-icon" onclick="handleDeleteProject(event, '${escapedPath}')" title="移除项目">
+      <button type="button" class="delete-project-btn btn-icon" ${projectListSaving ? 'disabled' : ''} title="${currentLanguage === 'zh' ? '解除关联' : 'Unlink project'}" aria-label="${escapeHtml(currentLanguage === 'zh' ? `解除关联 ${proj.name}` : `Unlink ${proj.name}`)}">
         <i data-lucide="trash-2" style="width:14px;height:14px;"></i>
       </button>`;
+    item.querySelector('.project-details').onclick = () => handleSelectProject(proj.path);
+    item.querySelector('.delete-project-btn').onclick = event => handleDeleteProject(event, proj.path);
     attachProjectDragEvents(item, proj);
     projectList.appendChild(item);
   });
   refreshIcons(projectList);
+  projectList.scrollTop = scrollTop;
 }
 
 function getSmartEmojiAndTags(skill) {
@@ -1492,16 +1559,13 @@ function buildDisplaySkills() {
     ? (projects.find(project => project.path === currentProjectPath) || null)
     : null;
   const cacheKey = buildDisplaySkills._cacheKey;
-  if (
-    buildDisplaySkills._cacheValue &&
-    cacheKey &&
-    cacheKey[0] === skills &&
-    cacheKey[1] === currentProjectPath &&
-    cacheKey[2] === currentLanguage &&
-    cacheKey[3] === activeProject &&
-    cacheKey[4] === globalSkillTargetOptions
-  ) {
-    return buildDisplaySkills._cacheValue;
+  // Switching projects changes only the extra rows, not the collection index.
+  if (cacheKey && cacheKey.skills === skills && cacheKey.language === currentLanguage &&
+      cacheKey.targets === globalSkillTargetOptions) {
+    if (cacheKey.path === currentProjectPath && cacheKey.project === activeProject) {
+      return buildDisplaySkills._cacheValue;
+    }
+    return withProjectRows(buildDisplaySkills._libraryRows);
   }
 
   const groups = new Map();
@@ -1580,7 +1644,7 @@ function buildDisplaySkills() {
       is_collection: true,
       collection_id: collectionId,
       collection_members: members,
-      modified_at: Math.max(0,...members.map(m=>m.modified_at||0)),
+      modified_at: members.reduce((latest, member) => Math.max(latest, member.modified_at || 0), 0),
       collection_child_count: childCount,
       collection_enabled_count: enabledCount,
       collection_configured_count: configuredCount,
@@ -1602,14 +1666,11 @@ function buildDisplaySkills() {
     });
   });
 
-  // Project-only skills are a read-only supplement in project mode. Keeping
-  // them out of `skills` ensures imports, collections, and sync inputs remain
-  // based solely on the global library.
-  if (activeProject && !activeProject.error) {
-    (activeProject.project_skills || []).forEach(skill => display.push(skill));
-    if (activeProject.project_rules) display.unshift(activeProject.project_rules);
-  }
-  display.forEach(item => {
+  display.forEach(indexSearchText);
+  buildDisplaySkills._libraryRows = display;
+  return withProjectRows(display);
+
+  function indexSearchText(item) {
     item._searchText = [
       item.title,
       item.display_title,
@@ -1619,13 +1680,27 @@ function buildDisplaySkills() {
       item.search_text || '',
       ...(item.tags || []),
     ].join(' ').toLowerCase();
-  });
-  displaySkillsByFilename = new Map(
-    display.map(skill => [skill.filename, skill])
-  );
-  buildDisplaySkills._cacheKey = [skills, currentProjectPath, currentLanguage, activeProject, globalSkillTargetOptions];
-  buildDisplaySkills._cacheValue = display;
-  return display;
+  }
+
+  function withProjectRows(library) {
+    let rows = library;
+    if (activeProject && !activeProject.error) {
+      const extra = activeProject.project_skills || [];
+      extra.forEach(indexSearchText);
+      rows = library.concat(extra);
+      if (activeProject.project_rules) {
+        indexSearchText(activeProject.project_rules);
+        rows.unshift(activeProject.project_rules);
+      }
+    }
+    displaySkillsByFilename = new Map(rows.map(skill => [skill.filename, skill]));
+    buildDisplaySkills._cacheKey = {
+      skills, path: currentProjectPath, language: currentLanguage,
+      project: activeProject, targets: globalSkillTargetOptions,
+    };
+    buildDisplaySkills._cacheValue = rows;
+    return rows;
+  }
 }
 
 function getCardFilename(event) {
@@ -2023,11 +2098,13 @@ function getSkillRowState(skill, { activeProj, statusMap, managedSkills, detache
 
 function updateSkillSelectionRows(filenames) {
   const changed = new Set(filenames);
+  const hasChildChanges = filenames.some(filename => !displaySkillsByFilename.has(filename));
   const rowContext = getProjectRowContext();
   for (const card of cardsGrid.querySelectorAll('.skill-card')) {
     const skill = displaySkillsByFilename.get(card.dataset.filename);
     if (!skill || skill.project_only) continue;
-    if (!changed.has(skill.filename) && !skill.collection_members?.some(member => changed.has(member.filename))) continue;
+    if (!changed.has(skill.filename) &&
+        !(hasChildChanges && skill.collection_members?.some(member => changed.has(member.filename)))) continue;
     const { statusHTML, isChecked, isPartiallyChecked } = getSkillRowState(skill, rowContext);
     card.querySelector('.skill-row-status').innerHTML = statusHTML;
     const toggle = card.querySelector('.js-toggle-skill');
@@ -2038,6 +2115,14 @@ function updateSkillSelectionRows(filenames) {
   }
 }
 
+function descriptionTooltip(skill, text) {
+  if (currentLanguage !== 'zh' || !skill.display_description || !skill.description || text === skill.description) {
+    return escapeHtml(text);
+  }
+  const label = {local: '本地摘要', ai: 'AI 生成', author: '作者简介', edited: 'Codex 整理', builtin: '内置简介'}[skill.display_description_source] || '已保存的简介';
+  return escapeHtml(label + ' · ' + text + '\n原文 · ' + skill.description);
+}
+
 function renderSkillsGrid() {
   if (typeof updateSearchControls === 'function') updateSearchControls();
   let filtered = buildDisplaySkills();
@@ -2046,6 +2131,7 @@ function renderSkillsGrid() {
   const fixedRules = filtered.filter(skill => skill.project_rules);
   filtered = filtered.filter(skill => !skill.project_rules);
   if (navSkillCount) navSkillCount.textContent = filtered.length;
+  if (typeof skillOrigins !== 'undefined') filtered = skillOrigins.filterRows(filtered);
   
   // Filter by Search Query
   if (query) {
@@ -2131,7 +2217,9 @@ function renderSkillsGrid() {
       ? (currentLanguage === 'zh' ? '项目配置' : 'Project settings')
       : (skill.display_title || skill.title);
     let resolvedDesc = skill.project_rules
-      ? (currentLanguage === 'zh' ? '当前项目的固定开发规约 · 目录、运行、验证与交付' : 'Local rules for development, testing and delivery')
+      ? (currentLanguage === 'zh'
+          ? '当前项目的固定开发规约 · ' + (skill.auto_maintenance ? 'AI 按需维护关键约定' : '确认同步后启用关键约定')
+          : 'Project rules · ' + (skill.auto_maintenance ? 'AI maintains lasting conventions' : 'Confirm sync to enable conventions'))
       : (skill.display_description || skill.description);
     if (!skill.display_description && skill.description === '此技能暂无详细描述信息。') {
       resolvedDesc = locales[currentLanguage].defaultDesc;
@@ -2153,9 +2241,7 @@ function renderSkillsGrid() {
     const safeMainTitle = escapeHtml(mainTitle);
     const safeSubTitle = escapeHtml(subTitle);
     const safeDesc = escapeHtml(resolvedDesc);
-    const descriptionHint = skill.display_description_source === 'local' && currentLanguage === 'zh'
-      ? escapeHtml('本地摘要 · ' + resolvedDesc + '\n原文 · ' + (skill.description || ''))
-      : safeDesc;
+    const descriptionHint = descriptionTooltip(skill, resolvedDesc);
     const displayFilename = skill.is_collection
       ? `${skill.collection_child_count} ${currentLanguage === 'zh' ? '个子技能' : 'child skills'}`
       : (skill.display_filename || skill.filename);
@@ -2169,7 +2255,8 @@ function renderSkillsGrid() {
       : skill.project_only
         ? (currentLanguage === 'zh' ? `只读查看项目 Skill：${resolvedTitle}` : `View project Skill read-only: ${resolvedTitle}`)
         : (currentLanguage === 'zh' ? `点击查看 ${resolvedTitle} 的 Markdown 文档` : `Click to view the Markdown document for ${resolvedTitle}`);
-    const localizedCategory = skill.project_rules ? (currentLanguage === 'zh' ? '项目规约' : 'Project rules') : getLocalizedCategory(getCanonicalCategory(skill));
+    const category = getCanonicalCategory(skill);
+    const localizedCategory = skill.project_rules ? (currentLanguage === 'zh' ? '项目规约' : 'Project rules') : getLocalizedCategory(category);
     const collectionActionLabel = currentProjectPath
       ? (currentLanguage === 'zh' ? '管理子技能' : 'Manage child skills')
       : (currentLanguage === 'zh' ? '查看子技能' : 'View child skills');
@@ -2194,13 +2281,16 @@ function renderSkillsGrid() {
           </button>`;
     card.innerHTML = `
       <div class="skill-row-primary">
-        <div class="skill-emoji" aria-hidden="true"><i data-lucide="${getSkillListIcon(skill)}"></i></div>
+        <div class="skill-emoji" data-category="${escapeHtml(category)}" aria-hidden="true"><i data-lucide="${getSkillListIcon(skill)}"></i></div>
         <div class="skill-info">
           <div class="skill-title-line">
             <h4 class="skill-title" title="${safeTitle}">${safeMainTitle}</h4>
             ${subTitle ? `<span class="skill-subtitle" title="${safeSubTitle}">${safeSubTitle}</span>` : ''}
           </div>
-          <span class="skill-file" title="${safeFilename}">${skill.is_collection ? '<i data-lucide="layers-3"></i>' : ''}${safeFilename}</span>
+          <span class="skill-file">
+            ${typeof skillOrigins !== 'undefined' ? skillOrigins.badge(skill) : ''}
+            <span class="skill-file-name" title="${safeFilename}">${skill.is_collection ? '<i data-lucide="layers-3"></i>' : ''}${safeFilename}</span>
+          </span>
         </div>
       </div>
       <p class="skill-row-description" title="${descriptionHint}">${safeDesc}</p>
@@ -2362,6 +2452,8 @@ function handleCodexGlobalButton(skill) {
 // ------------------------------------------
 
 async function handlePickProject() {
+  if (projectListSaving) return;
+  setProjectListSaving(true);
   try {
     const result = await window.pywebview.api.add_project_via_dialog();
     if (!result) return;
@@ -2369,12 +2461,18 @@ async function handlePickProject() {
       showToast(result.error, 'error');
       return;
     }
+    if (!result.path || !result.name) throw new Error('Invalid project');
+    if (!projects.some(project => project.path === result.path)) {
+      projects = [...projects, {path: result.path, name: result.name}];
+    }
+    if (currentProjectPath !== result.path) handleSelectProject(result.path);
+    projectList.querySelector('.project-item.active')?.scrollIntoView({block: 'nearest'});
     showToast(locales[currentLanguage].toastAssocSuccess + result.name, 'success');
-    currentProjectPath = result.path;
-    await fetchProjects();
-    handleSelectProject(result.path);
+    if (result.rules_warning) showToast(result.rules_warning, 'warning', {duration: 9000});
   } catch (e) {
     showToast((currentLanguage === 'zh' ? '关联项目失败: ' : 'Failed to link project: ') + e, 'error');
+  } finally {
+    setProjectListSaving(false);
   }
 }
 
@@ -2403,7 +2501,7 @@ async function handleCreateSkill() {
   }
 }
 
-function handleSelectProject(path) {
+function handleSelectProject(path, notifyExit = true) {
   if (currentProjectPath === path) {
     currentProjectPath = null;
     hydratingProjectPath = null;
@@ -2423,7 +2521,7 @@ function handleSelectProject(path) {
     renderCategoryFilterBar();
     renderSkillsGrid();
     updateStatistics();
-    showToast(locales[currentLanguage].exitProjectMode, 'success');
+    if (notifyExit) showToast(locales[currentLanguage].exitProjectMode, 'success');
     return;
   }
 
@@ -2495,9 +2593,11 @@ function _loadProjectState(proj) {
   renderProjectsList();
   renderCategoryFilterBar();
   renderSkillsGrid();
-  updateStatistics();
   if (!proj.error) queuePendingSyncSummary();
-  else pendingSyncSummary = null;
+  else {
+    pendingSyncSummary = null;
+    updateStatistics();
+  }
   refreshIcons(currentProjectDesc);
 }
 
@@ -2521,7 +2621,7 @@ function handleToggleCollectionMount(collectionSkill, isEnabled) {
       else enabledSkills.delete(member.filename);
     });
   syncBtn.classList.add('active');
-  updateSkillSelectionRows(collectionSkill.collection_members.map(member => member.filename));
+  updateSkillSelectionRows([collectionSkill.filename]);
   queuePendingSyncSummary();
 }
 
@@ -2613,12 +2713,14 @@ function resolveCollectionMemberProjectState(member, projectEnabledSkills) {
 }
 
 function isCollectionPartiallyEnabled(collectionMembers, projectEnabledSkills) {
-  const activeMembers = (Array.isArray(collectionMembers) ? collectionMembers : [])
-    .filter(member => member.collection?.effective_enabled);
-  const enabledCount = activeMembers.filter(
-    member => projectEnabledSkills.has(member.filename)
-  ).length;
-  return enabledCount > 0 && enabledCount < activeMembers.length;
+  let selected = false, unselected = false;
+  for (const member of Array.isArray(collectionMembers) ? collectionMembers : []) {
+    if (!member.collection?.effective_enabled) continue;
+    if (projectEnabledSkills.has(member.filename)) selected = true;
+    else unselected = true;
+    if (selected && unselected) return true;
+  }
+  return false;
 }
 
 function updateProjectCollectionMemberSelection(
@@ -2631,21 +2733,30 @@ function updateProjectCollectionMemberSelection(
 }
 // COLLECTION_MEMBER_PROJECT_STATE_HELPER_END
 
+function collectionAvailability(member) {
+  const info = member.collection;
+  const paused = Boolean(info.controller && info.controller_enabled === false && !info.is_controller);
+  const zh = currentLanguage === 'zh';
+  const label = info.is_controller
+    ? info.enabled ? (zh ? '主控可用' : 'Controller available') : (zh ? '主控停用' : 'Controller off')
+    : paused && info.enabled
+      ? (zh ? '选择已保留' : 'Choice preserved')
+      : info.effective_enabled ? (zh ? '全局可用' : 'Available') : (zh ? '全局停用' : 'Unavailable');
+  return { paused, label };
+}
+
 function openCollectionModal(collectionId) {
   const collectionSkill = getCollectionDisplaySkill(collectionId);
   if (!collectionSkill) return;
   const projectMode = Boolean(currentProjectPath);
+  const refreshing = activeCollectionId === collectionId;
   activeCollectionId = collectionId;
   collectionModalTitle.textContent = collectionSkill.title;
   collectionCategoryEditor.hidden = projectMode;
-  populateCollectionCategoryOptions(collectionSkill.category || '');
+  if (!projectMode) populateCollectionCategoryOptions(collectionSkill.category || '');
   collectionCategoryOptions.classList.toggle('busy', projectMode);
   collectionCategoryAdd.disabled = projectMode;
-  const hasPrimary = collectionSkill.collection_members.some(
-    member => member.filename === collectionId
-  );
-  const controller = collectionSkill.collection_controller;
-  const controllerEnabled = collectionSkill.collection_controller_enabled;
+  const hasPrimary = collectionSkill.collection_child_count < collectionSkill.collection_members.length;
   const childCount = collectionSkill.collection_child_count;
   collectionModalSummary.textContent = currentLanguage === 'zh'
     ? `${hasPrimary ? '1 个主控 + ' : ''}${childCount} 个子技能；${projectMode ? '当前项目独立配置' : '管理集合全局可用性和发布目标'}`
@@ -2658,12 +2769,8 @@ function openCollectionModal(collectionId) {
       ? '“可用”开关影响所有项目；“全局目标”按钮只管理该成员发布到哪些 Agent。'
       : 'Availability switches affect every project; global-target buttons only control where each member is published.';
 
-  const orderedMembers = [...collectionSkill.collection_members].sort((left, right) => {
-    if (left.collection?.is_controller) return -1;
-    if (right.collection?.is_controller) return 1;
-    return 0;
-  });
-  collectionMembersList.innerHTML = orderedMembers.map(member => {
+  const orderedMembers = skillOrigins.orderedMembers(collectionSkill);
+  renderCollectionMembers(orderedMembers, refreshing, member => {
     const displayFilename = member.display_filename || member.filename;
     const title = member.display_title || member.title;
     const description = member.display_description || member.description;
@@ -2671,22 +2778,14 @@ function openCollectionModal(collectionId) {
     const globallyEffective = Boolean(member.collection?.effective_enabled);
     const projectState = resolveCollectionMemberProjectState(member, enabledSkills);
     const isController = Boolean(member.collection?.is_controller);
-    const pausedByController = Boolean(controller && !controllerEnabled && !isController);
+    const { paused: pausedByController, label } = collectionAvailability(member);
     const stateText = projectMode
       ? !projectState.available
         ? (currentLanguage === 'zh' ? '全局停用' : 'Globally off')
         : projectState.selected
           ? (currentLanguage === 'zh' ? '当前项目已启用' : 'Enabled here')
           : (currentLanguage === 'zh' ? '当前项目未启用' : 'Disabled here')
-      : isController
-        ? (globallyEnabled
-          ? (currentLanguage === 'zh' ? '主控可用' : 'Controller available')
-          : (currentLanguage === 'zh' ? '主控停用' : 'Controller off'))
-        : pausedByController && globallyEnabled
-          ? (currentLanguage === 'zh' ? '选择已保留' : 'Choice preserved')
-          : globallyEffective
-            ? (currentLanguage === 'zh' ? '全局可用' : 'Available')
-            : (currentLanguage === 'zh' ? '全局停用' : 'Unavailable');
+      : label;
     const smart = getSmartEmojiAndTags(member);
     const globalState = member.codex_global_status || 'disabled';
     const globalEnabled = member.codex_global_enabled;
@@ -2712,8 +2811,11 @@ function openCollectionModal(collectionId) {
           <span class="collection-member-emoji">${escapeHtml(smart.emoji)}</span>
           <div class="collection-member-copy">
             <div class="collection-member-title">${escapeHtml(title)}${isController ? `<span class="controller-badge">${currentLanguage === 'zh' ? '主控' : 'Controller'}</span>` : ''}</div>
-            <div class="collection-member-description">${escapeHtml(description)}</div>
-            <div class="collection-member-file">${escapeHtml(displayFilename)}</div>
+            <div class="collection-member-description" title="${descriptionTooltip(member, description)}">${escapeHtml(description)}</div>
+            <div class="collection-member-file">
+              ${skillOrigins.badge(member)}
+              <span class="skill-file-name" title="${escapeHtml(displayFilename)}">${escapeHtml(displayFilename)}</span>
+            </div>
           </div>
         </div>
         <div class="collection-member-actions">
@@ -2736,8 +2838,8 @@ function openCollectionModal(collectionId) {
             </label>`}
         </div>
       </div>`;
-  }).join('');
-  activateModal(
+  });
+  if (!refreshing) activateModal(
     collectionModal,
     collectionModal.querySelector(
       projectMode
@@ -2745,13 +2847,63 @@ function openCollectionModal(collectionId) {
         : '.js-collection-global-action:not([disabled]), .js-collection-availability-toggle:not([disabled])'
     )
   );
-  lucide.createIcons();
   const editCollectionButton = document.getElementById('collection-edit-button');
   editCollectionButton.textContent = currentLanguage === 'zh' ? '编辑集合' : 'Edit collection';
   editCollectionButton.onclick = () => openCollectionEditor(collectionId);
 }
 
+// Keep the initial DOM and icon work bounded even for a large collection.
+// A real button keeps later batches reachable by keyboard and without observers.
+function renderCollectionMembers(members, refreshing, rowHtml) {
+  const list = collectionMembersList;
+  const scrollTop = refreshing ? list.scrollTop : 0;
+  const batchSize = 48;
+  const initialSize = refreshing ? Math.max(batchSize, list.querySelectorAll('.collection-member').length) : batchSize;
+  renderCollectionMembers.observer?.disconnect();
+  renderCollectionMembers.observer = null;
+  list.replaceChildren();
+  let offset = 0;
+  const more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'btn btn-secondary';
+  more.onclick = () => appendRows(batchSize);
+
+  function appendRows(count) {
+    const focusNext = document.activeElement === more;
+    more.remove();
+    const template = document.createElement('template');
+    const batch = members.slice(offset, offset + count);
+    template.innerHTML = batch.map(rowHtml).join('');
+    offset += batch.length;
+    refreshIcons(template.content);
+    const next = focusNext && template.content.querySelector('.js-view-collection-member');
+    list.append(template.content);
+    if (offset < members.length) {
+      more.textContent = (currentLanguage === 'zh' ? '加载更多' : 'Load more') + ` · ${offset} / ${members.length}`;
+      list.append(more);
+    } else {
+      renderCollectionMembers.observer?.disconnect();
+      renderCollectionMembers.observer = null;
+    }
+    if (next) next.focus();
+  }
+
+  appendRows(initialSize);
+  list.scrollTop = scrollTop;
+  if (offset < members.length && typeof IntersectionObserver === 'function') {
+    const observer = new IntersectionObserver(entries => {
+      if (observer === renderCollectionMembers.observer && entries.some(entry => entry.isIntersecting)) {
+        appendRows(batchSize);
+      }
+    }, { root: list, rootMargin: '240px 0px' });
+    renderCollectionMembers.observer = observer;
+    observer.observe(more);
+  }
+}
+
 function closeCollectionModal() {
+  renderCollectionMembers.observer?.disconnect();
+  renderCollectionMembers.observer = null;
   deactivateModal(collectionModal);
   activeCollectionId = null;
 }
@@ -2789,11 +2941,15 @@ collectionMembersList.addEventListener('change', event => {
     return;
   }
   updateProjectCollectionMemberSelection(enabledSkills, filename, enabled);
+  projectSelectionDirty = true;
   syncBtn.classList.add('active');
-  updateSkillSelectionRows([filename]);
+  const row = input.closest('.collection-member');
+  row.classList.toggle('enabled', enabled);
+  row.querySelector('.collection-member-state').textContent = enabled
+    ? (currentLanguage === 'zh' ? '当前项目已启用' : 'Enabled here')
+    : (currentLanguage === 'zh' ? '当前项目未启用' : 'Disabled here');
+  updateSkillSelectionRows([collection.filename]);
   queuePendingSyncSummary();
-  const collectionId = activeCollectionId;
-  if (collectionId) openCollectionModal(collectionId);
   const displayFilename = member.display_filename || filename;
   showToast(
     currentLanguage === 'zh'
@@ -2805,6 +2961,55 @@ collectionMembersList.addEventListener('change', event => {
 // COLLECTION_PROJECT_MEMBER_TOGGLE_END
 
 // COLLECTION_AVAILABILITY_TOGGLE_START
+function applyCollectionAvailability(collection, result) {
+  // The cached group and the library share member objects. Availability never
+  // changes searchable text, category or ordering.
+  const enabled = new Set(result.enabled_members);
+  const controller = result.controller;
+  const controllerEnabled = !controller || enabled.has(controller);
+  const changed = new Map();
+  let configuredCount = 0;
+  for (const member of collection.collection_members) {
+    const info = member.collection;
+    const selected = enabled.has(member.filename);
+    if (selected) configuredCount++;
+    if (member.filename !== result.filename && selected === info.enabled &&
+        controllerEnabled === info.controller_enabled && controller === info.controller) continue;
+    info.controller = controller;
+    info.is_controller = controller === member.filename;
+    info.controller_enabled = controllerEnabled;
+    info.enabled = selected;
+    info.effective_enabled = selected && controllerEnabled;
+    changed.set(member.filename, member);
+  }
+  collection.collection_controller = controller;
+  collection.collection_controller_enabled = controllerEnabled;
+  collection.collection_configured_count = configuredCount;
+  collection.collection_enabled_count = controllerEnabled ? configuredCount : 0;
+
+  if (currentProjectPath) {
+    // A write can complete after leaving the library. Preserve project choices.
+    updateSkillSelectionRows([collection.filename]);
+    if (hydratingProjectPath !== currentProjectPath) queuePendingSyncSummary();
+    if (activeCollectionId === collection.collection_id) openCollectionModal(activeCollectionId);
+    return;
+  }
+  if (activeCollectionId !== collection.collection_id) return;
+  for (const row of collectionMembersList.querySelectorAll('.collection-member')) {
+    const member = changed.get(row.dataset.filename);
+    if (!member) continue;
+    const { paused, label } = collectionAvailability(member);
+    const toggle = row.querySelector('.js-collection-availability-toggle');
+    toggle.checked = member.collection.enabled;
+    toggle.disabled = paused;
+    row.classList.toggle('controller-paused', paused);
+    row.classList.toggle('enabled', member.collection.effective_enabled);
+    row.querySelector('.collection-member-state').textContent = label;
+  }
+}
+
+// Keep whole-collection replies in the same order as the user's changes.
+let collectionAvailabilityQueue = Promise.resolve();
 collectionMembersList.addEventListener('change', async event => {
   if (!event.target.matches('.js-collection-availability-toggle')) return;
   if (currentProjectPath) {
@@ -2821,20 +3026,28 @@ collectionMembersList.addEventListener('change', async event => {
   const input = event.target;
   const filename = input.dataset.filename;
   const enabled = input.checked;
+  const collectionId = activeCollectionId;
+  const library = skillsDirPath.textContent;
   input.disabled = true;
   try {
-    const result = await window.pywebview.api.set_collection_member_enabled(
-      activeCollectionId,
-      filename,
-      enabled
-    );
+    const write = collectionAvailabilityQueue.then(() => {
+      if (library !== skillsDirPath.textContent) return;
+      return window.pywebview.api.set_collection_member_enabled(collectionId, filename, enabled);
+    });
+    collectionAvailabilityQueue = write.catch(() => {});
+    const result = await write;
+    if (library !== skillsDirPath.textContent) return;
     if (result.error) throw new Error(result.error);
-    await fetchSkills();
-    const collectionId = activeCollectionId;
-    if (collectionId) openCollectionModal(collectionId);
-    const member = getCollectionDisplaySkill(collectionId)?.collection_members?.find(
-      item => item.filename === filename
-    );
+    const collection = getCollectionDisplaySkill(collectionId);
+    if (!fetchSkills.inFlight && collection && Array.isArray(result.enabled_members) &&
+        typeof result.controller === 'string') {
+      applyCollectionAvailability(collection, result);
+    } else {
+      // Supersede any in-flight library read that may predate this change.
+      await fetchSkills();
+      if (activeCollectionId === collectionId) openCollectionModal(collectionId);
+    }
+    const member = collection?.collection_members.find(item => item.filename === filename);
     const displayFilename = member?.display_filename || filename;
     showToast(
       currentLanguage === 'zh'
@@ -2873,34 +3086,28 @@ collectionMembersList.addEventListener('click', event => {
 
 async function handleDeleteProject(event, path) {
   event.stopPropagation();
+  if (projectListSaving) return;
   const confirmed = await showCustomDialog({
     title: currentLanguage === 'zh' ? '解除关联' : 'Unlink Project',
-    message: locales[currentLanguage].confirmRemove,
+    message: path + '\n\n' + locales[currentLanguage].confirmRemove,
     emoji: '📂'
   });
-  if (!confirmed) return;
+  if (!confirmed || projectListSaving) return;
+  setProjectListSaving(true);
   try {
     const deleted = await window.pywebview.api.delete_project(path);
-    if (deleted?.error) throw new Error(deleted.error);
-    showToast(locales[currentLanguage].toastRemoveSuccess, 'success');
+    if (!deleted?.ok) throw new Error(deleted?.error || 'Project removal was not saved');
+    projects = projects.filter(project => project.path !== path);
     if (currentProjectPath === path) {
-      currentProjectPath = null;
-      pendingSyncRequestId++;
-      clearTimeout(pendingSyncTimer);
-      pendingSyncTimer = null;
-      pendingSyncQueued = false;
-      pendingSyncSummary = null;
-      currentProjectTitle.textContent = locales[currentLanguage].noProjectTitle;
-      currentProjectDesc.textContent = locales[currentLanguage].noProjectDesc;
-      syncBtn.setAttribute('disabled', 'true');
-      undoSyncBtn.setAttribute('disabled', 'true');
-      syncBtn.classList.remove('pulsing-btn', 'active');
+      handleSelectProject(path, false);
+    } else {
+      renderProjectsList();
     }
-    await fetchProjects();
-    renderSkillsGrid();
-    updateStatistics();
+    showToast(locales[currentLanguage].toastRemoveSuccess, 'success');
   } catch (e) {
     showToast((currentLanguage === 'zh' ? '移除失败: ' : 'Failed to remove: ') + e, 'error');
+  } finally {
+    setProjectListSaving(false);
   }
 }
 
@@ -3248,7 +3455,12 @@ function buildSyncReview(preview) {
       { value: preview.skill_summary?.delete || 0, label: isZh ? `移除 Skill（${summary.delete || 0} 个文件）` : `Remove Skills (${summary.delete || 0} files)`, tone: summary.delete ? 'warning' : '' },
       { value: (preview.scope_conflict_count || 0) + (preview.has_conflicts ? 1 : 0), label: isZh ? '冲突信号' : 'Conflict signals', tone: preview.has_conflicts ? 'danger' : '' }
     ],
-    sections: [...((preview.shared_skills || []).length ? [{
+    sections: [...(preview.adds_project_rules ? [{
+      title: isZh ? 'AGENTS.md · 项目关键约定' : 'AGENTS.md · Project conventions',
+      items: [isZh
+        ? '确认同步后添加维护说明。编码助手和 SkillOps 仅在长期约定变化时更新本节，保留手写规约和项目配置。'
+        : 'Sync adds guidance for coding assistants and SkillOps to keep lasting conventions current. Manual rules and form fields are preserved.']
+    }] : []), ...((preview.shared_skills || []).length ? [{
       title: isZh ? '共享主库内容（项目仅保存入口）' : 'Shared library (project entries only)',
       items: [isZh ? '已自动识别文件量较大的 Skill，仅同步入口并注明主库位置；其他 Skill 完整同步。使用时需能访问主库。' : 'Large packages were detected automatically. Their entries record the source library location; other Skills are copied in full. The source library must remain accessible.', ...preview.shared_skills.flatMap(item => [
         `${item.filename} · ${item.file_count} ${isZh ? '个源文件 →' : 'source files →'} ${item.project_file_count} ${isZh ? '个项目文件' : 'project files'}`,
@@ -3756,8 +3968,8 @@ function renderOpenaiToolDependencies() {
         </div>
         <div class="openai-tool-grid">
           <div class="openai-tool-field">
-            <label>${escapeHtml(t.openaiToolType)}</label>
-            <select class="openai-tool-select" data-field="type">${typeOptions}</select>
+            <label for="openai-tool-type-${index}">${escapeHtml(t.openaiToolType)}</label>
+            <select class="openai-tool-select" id="openai-tool-type-${index}" data-field="type">${typeOptions}</select>
           </div>
           <div class="openai-tool-field">
             <label>${escapeHtml(t.openaiToolValue)}</label>
@@ -3768,8 +3980,8 @@ function renderOpenaiToolDependencies() {
             <input class="openai-tool-input" data-field="description" value="${escapeHtml(tool.description || '')}">
           </div>
           <div class="openai-tool-field">
-            <label>${escapeHtml(t.openaiToolTransport)}</label>
-            <select class="openai-tool-select" data-field="transport">${transportOptions}</select>
+            <label for="openai-tool-transport-${index}">${escapeHtml(t.openaiToolTransport)}</label>
+            <select class="openai-tool-select" id="openai-tool-transport-${index}" data-field="transport">${transportOptions}</select>
           </div>
           <div class="openai-tool-field wide">
             <label>${escapeHtml(t.openaiToolUrl)}</label>
@@ -4057,6 +4269,7 @@ async function openSkillViewer(filename) {
     ? (currentLanguage === 'zh' ? '项目 Skill · 只读' : 'Project Skill · Read-only')
     : (currentLanguage === 'zh' ? 'Skill 文档' : 'Skill document');
   skillDetailMeta.innerHTML = `
+    ${skillOrigins.badge(skill)}
     <span><i data-lucide="folder"></i>${escapeHtml(skill.display_filename || filename)}</span>
     <span><i data-lucide="tag"></i>${escapeHtml(category)}</span>
     ${(smart.tags || []).slice(0, 3).map(tag => `<span class="detail-tag">${escapeHtml(tagTranslations[currentLanguage]?.[tag] || tag)}</span>`).join('')}`;
@@ -4366,6 +4579,7 @@ const settingsGlobalTargets = document.getElementById('settings-global-targets')
 function setActiveSettingsNav(sectionId) {
   const navMap = {
     'settings-section-general': 'settings-nav-general',
+    'settings-section-updates': 'settings-nav-updates',
     'settings-section-paths': 'settings-nav-paths',
     'settings-section-targets': 'settings-nav-targets',
     'settings-section-ai': 'settings-nav-ai',
@@ -4391,7 +4605,7 @@ function scrollSettingsSection(sectionId) {
 settingsModal?.querySelector('.settings-body')?.addEventListener('scroll', event => {
   if (Date.now() < settingsScrollLockUntil) return;
   const container = event.currentTarget;
-  const sections = ['settings-section-general', 'settings-section-paths', 'settings-section-targets', 'settings-section-ai'];
+  const sections = ['settings-section-general', 'settings-section-updates', 'settings-section-paths', 'settings-section-targets', 'settings-section-ai'];
   let active = sections[0];
   if (container.scrollTop + container.clientHeight >= container.scrollHeight - 8) {
     active = sections[sections.length - 1];
@@ -4429,6 +4643,13 @@ function syncGlobalTargetSettings() {
   });
 }
 
+function changedGlobalTargets(container, configured) {
+  // A temporarily missing client should not block a theme change or lose its selection.
+  const inputs = [...container.querySelectorAll('input[type="checkbox"]:enabled')];
+  if (inputs.every(input => input.checked === configured.includes(input.value))) return null;
+  return inputs.filter(input => input.checked).map(input => input.value);
+}
+
 function syncSettingsChoiceControls() {
   document.querySelectorAll('[data-settings-choice]').forEach(group => {
     const target = group.dataset.settingsChoice === 'language'
@@ -4454,7 +4675,7 @@ document.querySelectorAll('[data-settings-choice]').forEach(group => {
   });
 });
 
-function openSettingsModal() {
+function openSettingsModal(section = 'settings-section-general') {
   settingsLanguage.value = currentLanguage;
   settingsTheme.value = currentTheme;
   syncSettingsChoiceControls();
@@ -4469,13 +4690,16 @@ function openSettingsModal() {
   document.getElementById('settings-apikey').type = 'password';
   document.getElementById('settings-ai-import-optimization').checked = aiImportOptimization;
   document.getElementById('settings-ai-display-translation').checked = aiDisplayTranslation;
+  skillUpdates.loadPreferences();
   updateAIConfigurationIndicators();
 
-  setActiveSettingsNav('settings-section-general');
+  const showUpdates = section === 'settings-section-updates';
+  setActiveSettingsNav(showUpdates ? section : 'settings-section-general');
   const selectedLanguageChoice = document.querySelector(
     '[data-settings-choice="language"] .settings-choice.selected'
   );
-  activateModal(settingsModal, selectedLanguageChoice);
+  activateModal(settingsModal, showUpdates ? document.getElementById('settings-auto-check') : selectedLanguageChoice);
+  if (showUpdates) requestAnimationFrame(() => scrollSettingsSection(section));
   refreshIcons(settingsModal);
 }
 
@@ -4515,19 +4739,21 @@ async function handleSaveSettings() {
       language: settingsLanguage.value,
       theme: settingsTheme.value,
       default_scan_dir: settingsScanDir.value,
+      auto_check_updates: document.getElementById('settings-auto-check').checked,
+      silent_updates: document.getElementById('settings-silent').checked,
+      sync_after_updates: document.getElementById('settings-update-sync').checked,
       ai_import_optimization: document.getElementById('settings-ai-import-optimization').checked,
       ai_display_translation: document.getElementById('settings-ai-display-translation').checked,
-      global_skill_targets: Array.from(
-        settingsGlobalTargets.querySelectorAll('input[type="checkbox"]:checked')
-      ).map(input => input.value)
     };
-    if (!settings.global_skill_targets.length) {
+    const changedTargets = changedGlobalTargets(settingsGlobalTargets, globalSkillTargets);
+    if (changedTargets && !changedTargets.length) {
       showToast(
         currentLanguage === 'zh' ? '请至少选择一个全局启用目标' : 'Select at least one global target',
         'warning'
       );
       return;
     }
+    if (changedTargets) settings.global_skill_targets = changedTargets;
     settings.ai_reasoning_effort = document.getElementById('settings-reasoning-effort').value;
     settings.deepseek_api_key = document.getElementById('settings-apikey').value.trim();
     settings.deepseek_model = document.getElementById('settings-aimodel').value.trim() || deepseekModel;
@@ -4553,6 +4779,7 @@ async function handleSaveSettings() {
     defaultScanDir = result.default_scan_dir;
     aiImportOptimization = Boolean(result.ai_import_optimization);
     aiDisplayTranslation = Boolean(result.ai_display_translation);
+    skillUpdates.configure(result);
     globalSkillTargets = result.global_skill_targets || ['codex'];
     globalSkillTargetOptions = result.global_skill_target_options || globalSkillTargetOptions;
     skillsDirPath.textContent = result.skills_dir;

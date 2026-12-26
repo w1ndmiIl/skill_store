@@ -14,12 +14,55 @@ def is_blank_description(text):
     return not isinstance(text, str) or text.strip() in _EMPTY
 
 
-def has_chinese_description(text: str) -> bool:
-    """Allow technical, mixed-language descriptions without treating a product name as prose."""
-    if is_blank_description(text):
+CHINESE_DESCRIPTION_STYLE = (
+    "用自然的简体中文说明具体用途。直接写动作、处理对象和结果，必要时保留关键适用条件、"
+    "限制及技术名词。用一两句，通常 30 到 65 字，信息少可更短。不要自称 Skill、堆触发词、"
+    "写宣传语或补充原文没有的功能。例如“从论文中提取研究问题、方法和实验结果，整理成组会幻灯片和逐页讲稿。”"
+)
+
+
+@lru_cache(maxsize=1024)
+def _chinese_prose(sample: str) -> bool:
+    if not re.search(r"[\u3400-\u9fff]{2}", sample) or re.search(r"[\u3040-\u30ff]", sample):
         return False
-    sample = text.strip()[:1000]
-    return bool(re.search(r"[\u3400-\u9fff]{2}", sample)) and not re.search(r"[\u3040-\u30ff]", sample)
+    # English descriptions often append a Chinese keyword list after "Use for …".
+    # A Chinese sentence may itself contain several English product or API names.
+    lead = re.split(r"[\u3400-\u9fff]", sample, maxsplit=1)[0]
+    if re.search(r"\b(?:use (?:this (?:skill )?)?(?:for|when)|triggers?|keywords?)\b", lead, re.I):
+        return False
+    english = re.findall(r"\b[a-z]{2,}\b", lead)
+    return len(english) < 4 or len(re.findall(r"[\u3400-\u9fff]", sample)) >= len(english) * 2
+
+
+def has_chinese_description(text: str) -> bool:
+    """Distinguish a Chinese explanation from Chinese search keywords in English prose."""
+    return not is_blank_description(text) and _chinese_prose(text.strip()[:1000])
+
+
+@lru_cache(maxsize=1024)
+def brief_chinese_description(text: str) -> str:
+    """Clean display copy at sentence boundaries. Never trim away a stated restriction."""
+    value = " ".join(text.split())
+    cleaned = re.sub(
+        r"^(?:本|该|此|这个)\s*(?:技能|Skill)\s*(?:主要)?(?:用于|可以|能够|可帮助(?:用户)?)\s*",
+        "", value, flags=re.I,
+    )
+    if cleaned != value and has_chinese_description(cleaned):
+        value = cleaned
+    if len(value) <= 76:
+        return value
+    # Prefer a complete task description over lists of examples or invocation phrases.
+    sentences = re.split(r"(?<=[。！？])\s*", value)
+    result = ""
+    for sentence in sentences:
+        if result and (len(result) + len(sentence) > 76 or re.match(r"^(?:当用户|触发词|触发条件|关键词|使用场景)", sentence)):
+            break
+        result += sentence
+    tail = "".join(sentences)[len(result):]
+    if (len(result) < 12 or not has_chinese_description(result)
+            or re.search(r"不能|不[可应得用支适]|仅[限在供用]|禁止|必须|除非|不要|需要授权|只[限在能读供]", tail)):
+        return value
+    return result
 
 
 # A small vocabulary for common Skill tasks. Keep unrecognized product names intact.
@@ -100,6 +143,47 @@ def _subject(text: str) -> str:
 
 def _topic_summary(source: str) -> str:
     """Describe recognizable workflows without matching filenames or inferring missing steps."""
+    # Match declared tasks and their outputs, independent of the package or file name.
+    lead = re.split(r"[.!?;](?:\s|$)", source, maxsplit=1)[0]
+    if "scientific figures" in lead and "python or r" in lead and "create, revise, audit, and export" in lead:
+        return "使用 Python 或 R 制作、修改、检查并导出论文图表。"
+    if "chinese academic pptx" in lead and "from a scientific paper" in lead and "create" in lead:
+        inputs = "论文或阅读笔记" if "reading notes" in lead else "论文"
+        detail = "，配上原文插图和逐页讲稿" if "source figures and speaker notes" in lead else ""
+        return f"将{inputs}整理成中文学术演示文稿{detail}。"
+    if "editable powerpoint" in lead and "reconstruct" in lead:
+        formats = [label for key, label in (("slide images", "幻灯片图片"), ("screenshots", "截图"),
+                   ("scanned pdf", "扫描版 PDF"), ("image-only pptx", "纯图片 PPTX")) if key in lead]
+        if formats:
+            inputs = "、".join(formats)
+            return "把" + inputs + (" " if inputs[-1].isascii() else "") + "还原为可编辑的 PowerPoint 幻灯片。"
+    if "statistical reporting" in lead and "manuscript" in lead and "audit" in lead:
+        items = [v for k, v in (("sample size", "样本量"), ("p values", "p 值"),
+                 ("confidence intervals", "置信区间"), ("multiple-comparison", "多重比较校正")) if k in source]
+        return "检查论文的统计报告" + ("，核对" + "、".join(items) + "的写法" if items else "") + "。"
+    if all(key in lead for key in ("paper card", "experiment-to-claim evidence", "methods", "limitations")):
+        return "把单篇论文整理成精读卡片，梳理研究方法、各项结论的实验证据和研究局限。"
+    if all(key in lead for key in ("search literature across sources", "mesh strategies", "verify", "citation-impact")):
+        return "跨库检索文献，设计 MeSH 检索式，核对引文并分析引用影响。"
+    if all(key in lead for key in ("find and verify", "nature/cns", "claim-to-source mapping")):
+        return "从 Nature 和 CNS 系列期刊中查找并核实支持论文论点的文献，逐条标明出处。"
+    if all(key in lead for key in ("draft or audit", "data/code availability statements", "repository", "fair metadata")):
+        return "撰写或核查论文的数据与代码可用性声明，说明获取途径、存储方案和 FAIR 元数据。"
+    if all(key in lead for key in ("research papers", "inventor materials", "chinese invention patent drafts", "technical disclosures")):
+        return "根据论文或发明材料撰写中文发明专利草案和技术交底书。"
+    if all(key in lead for key in ("existing academic prose", "polish, translate", "tighten", "evidence boundaries")):
+        return "润色、翻译或精简已有学术文稿，保留事实、专业术语和证据所支持的结论。"
+    if all(key in lead for key in ("chinese-english paper readers", "aligned text", "figures", "tables", "equations")):
+        return "制作中英文对照的论文精读稿，按原文对齐正文、图表和公式。"
+    if all(key in lead for key in ("draft", "revise", "responses to peer review", "revision cover letters", "latex")):
+        return "起草或修订审稿意见回复和返修信，整理标注改动的论文或 LaTeX 返修材料。"
+    if all(key in lead for key in ("mock peer review", "scientific manuscripts", "significance", "validity", "major/minor")):
+        return "模拟同行评审，评估论文的研究意义和结论可信度，区分主要问题与次要问题。"
+    if all(key in lead for key in ("draft or restructure", "scientific manuscript arguments", "initial-submission materials", "evidence")):
+        return "依据作者提供的证据组织论文论证，起草或重写章节，准备首次投稿材料。"
+    if "research proposals" in lead and "opening reports" in lead and "research plans" in lead:
+        if "compose, revise, or audit" in lead:
+            return "依据已有研究材料，撰写、修改或审查项目申请书、开题报告和研究计划。"
     if "academic full text" in source:
         options = [label for key, label in (
             ("cnki", "知网机构访问"), ("oa retrieval", "开放获取检索"),
@@ -111,7 +195,7 @@ def _topic_summary(source: str) -> str:
             ("multi-source search", "多源检索"), ("scoring", "文献评分"), ("fine reading", "精读"),
             ("formatted delivery", "格式化交付"), ("archival", "归档"),
         ) if key in source]
-        return "用于文献发现" + ("，涵盖" + "、".join(steps) if steps else "") + "。"
+        return "发现并整理研究文献" + ("，支持" + "、".join(steps) if steps else "") + "。"
     if "paper card" in source and "deep-reading" in source:
         formats = [label for label in ("PDF", "DOI", "arXiv") if label.lower() in source]
         return "根据原文制作单篇论文的精读卡片" + ("，支持" + "、".join(formats) + "等输入" if formats else "") + "。"
@@ -186,6 +270,10 @@ def _summary(title: str, description: str) -> str:
                     return f"从{_inline(where)}中{action}{_inline(label)}。"
                 if action in ("创建", "生成"):
                     return f"根据{_inline(where)}{action}{_inline(label)}。"
+            tools = re.search(r"\s+(?:using|with|in)\s+([A-Z][\w+#.-]*(?:(?: or | and )[A-Z][\w+#.-]*)?)$", rest)
+            if tools:
+                name = tools[1].replace(" or ", " 或 ").replace(" and ", " 和 ")
+                return f"用 {name} {action}{_inline(label)}。"
             return f"{action}{_inline(label)}。"
     topics = list(dict.fromkeys(_TOPICS[m[0].lower()] for m in _TERMS.finditer(source)))[:3]
     if topics:
@@ -200,15 +288,22 @@ def _inline(label):
 
 def apply_local_summary(skill: dict) -> None:
     """Supply Chinese display text only when a valid source or translation is missing."""
-    if has_chinese_description(skill.get("display_description")):
+    translated = skill.get("display_description")
+    if has_chinese_description(translated):
+        skill["display_description"] = brief_chinese_description(translated)
         return
     skill.pop("display_description", None)
+    skill.pop("display_description_source", None)
     text = skill.get("description", "")
     if has_chinese_description(text):
+        short = brief_chinese_description(text)
+        if short != text:
+            skill["display_description"] = short
+            skill["display_description_source"] = "local"
         return
     supplied = skill.get("description_zh", "")
     if has_chinese_description(supplied):
-        skill["display_description"] = supplied
+        skill["display_description"] = brief_chinese_description(supplied)
         skill["display_description_source"] = "author"
         return
     summary = _summary(str(skill.get("title") or "")[:120], str(text or "")[:800])

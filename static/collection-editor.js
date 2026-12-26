@@ -53,6 +53,7 @@ function refreshCollectionEditorLabels(){
   for(const [id,pair] of Object.entries(text))document.getElementById(id).textContent=uiText(...pair);
   document.getElementById('collection-editor-all').querySelector('strong').textContent=uiText('整个集合','Entire collection');
   document.getElementById('collection-editor-search').placeholder=uiText('搜索成员…','Search members…');
+  document.getElementById('collection-editor-shared').placeholder=uiText('例如，默认使用中文，并为结论提供来源。','For example, cite sources for each conclusion.');
 }
 function renderCollectionEditorNavigation(){
   const state=collectionEditorState;if(!state)return;

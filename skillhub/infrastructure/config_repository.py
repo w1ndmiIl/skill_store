@@ -53,6 +53,9 @@ class ConfigRepository:
             "projects": [],
             "language": "zh",
             "theme": "light",
+            "auto_check_updates": True,
+            "silent_updates": False,
+            "sync_after_updates": False,
             "default_scan_dir": os.path.expanduser("~"),
             "ai_import_optimization": False,
             "ai_display_translation": False,
@@ -100,6 +103,9 @@ class ConfigRepository:
             config["skills_dir"] = defaults["skills_dir"]
         for key in (
             "projects",
+            "auto_check_updates",
+            "silent_updates",
+            "sync_after_updates",
             "ai_import_optimization",
             "ai_display_translation",
             "global_skill_targets",

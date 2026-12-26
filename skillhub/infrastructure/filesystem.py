@@ -7,21 +7,25 @@ import shutil
 import stat
 import uuid
 import threading
+import time
 
 from skillhub.domain.naming import normalize_relative_path
+from .asset_reads import ordered_asset_batches
 
 
 def get_file_md5(file_path: str, cache: dict = None) -> str:
     if isinstance(cache, FileHashCache):
         return cache.md5(file_path)
-    if not os.path.exists(file_path) or os.path.isdir(file_path):
+    if not os.path.isfile(file_path):
         return ""
-    cache_key = os.path.normcase(os.path.abspath(file_path))
-    if cache is not None and cache_key in cache:
-        return cache[cache_key]
+    if cache is not None:
+        cache_key = os.path.normcase(os.path.abspath(file_path))
+        if cache_key in cache:
+            return cache[cache_key]
     digest = hashlib.md5()
+    # Most Skill assets are tiny. Avoid a fresh megabyte allocation for each read.
     with open(file_path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        while chunk := handle.read(64 * 1024):
             digest.update(chunk)
     value = digest.hexdigest()
     if cache is not None:
@@ -164,87 +168,175 @@ def is_path_reparse_point(path: str) -> bool:
     return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
-class TreeHashCache:
-    """Stat-validated SHA-256 tree cache for read-only status/scan queries."""
+def _python_bytecode(prefix, filename):
+    """Only ignore interpreter output in its usual cache directory for library inspections."""
+    return (filename.endswith(".pyc") and
+            (prefix == "__pycache__/" or prefix.endswith("/__pycache__/")))
 
-    def __init__(self):
+
+class TreeHashCache:
+    """Stat-validated digests for read-only status queries, never write approvals."""
+
+    # Share large-tree results across launches. A bounded lifetime also covers
+    # tools that rewrite a file in place and restore its exact timestamps.
+    DISK_THRESHOLD = 512
+    MAX_AGE = 3600
+    # Inspections still compare the full file list and stat signatures on every
+    # visit. Unchanged large libraries need a content reread at most once a day.
+    INSPECTION_MAX_AGE = 24 * 3600
+
+    def __init__(self, library="", cache_directory=""):
         self.entries = {}
         self.lock = threading.RLock()
+        self.library = os.path.normcase(os.path.abspath(library)) if library else ""
+        self.cache_directory = cache_directory
 
     @staticmethod
-    def _tree_signature(path: str):
-        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    def _tree_signature(path: str, *, ignore_bytecode=False):
         try:
-            if os.path.isfile(path):
-                st = os.stat(path)
-                if not stat.S_ISREG(st.st_mode):
-                    return None
-                return (("file", st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino),)
-            if not os.path.isdir(path):
+            root = os.stat(path)
+            if stat.S_ISREG(root.st_mode):
+                return (("file", root.st_mtime_ns, root.st_ctime_ns, root.st_size, root.st_ino),)
+            if not stat.S_ISDIR(root.st_mode):
                 return None
             signature = []
-            pending = [path]
+            pending = [(path, "", root)]
             while pending:
-                current = pending.pop()
-                subdirs = []
-                files = []
+                current, prefix, info = pending.pop()
+                # On Windows DirEntry.stat may omit the inode. A directory
+                # timestamp also catches replacements that preserve file times.
                 with os.scandir(current) as it:
-                    for entry in it:
-                        name = entry.name
-                        if entry.is_dir(follow_symlinks=True):
-                            if name != "__MACOSX":
-                                subdirs.append((name, entry.path))
-                        elif entry.is_file(follow_symlinks=True):
-                            files.append((name, entry))
-                subdirs.sort(key=lambda item: item[0])
-                files.sort(key=lambda item: item[0])
-                for _name, entry in files:
-                    st = entry.stat(follow_symlinks=False)
-                    if entry.is_symlink() or (getattr(st, "st_file_attributes", 0) & reparse_flag):
-                        st = os.stat(entry.path)
-                    relative = normalize_relative_path(os.path.relpath(entry.path, path))
-                    signature.append((relative, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
-                for _name, subpath in reversed(subdirs):
-                    pending.append(subpath)
+                    entries = sorted(it, key=lambda entry: entry.name)
+                if (ignore_bytecode and prefix.endswith("__pycache__/")
+                        and all(_python_bytecode(prefix, e.name) and e.is_file() for e in entries)):
+                    # Creating a new cache file changes the directory timestamp.
+                    signature.append((prefix,))
+                    continue
+                signature.append((prefix, info.st_mtime_ns, info.st_ctime_ns, info.st_ino))
+                for entry in entries:
+                    relative = prefix + entry.name
+                    if entry.is_dir():
+                        if entry.name != "__MACOSX" and not entry.is_symlink():
+                            pending.append((entry.path, relative + "/", entry.stat()))
+                    elif entry.is_file():
+                        if ignore_bytecode and _python_bytecode(prefix, entry.name):
+                            continue
+                        st = entry.stat()
+                        signature.append((relative, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
             return tuple(signature)
         except OSError:
             return None
 
-    def sha256(self, path: str) -> str:
+    def _disk_entry(self, key, signature):
+        if (len(signature) < self.DISK_THRESHOLD or not self.cache_directory
+                or os.path.dirname(key) != self.library):
+            return "", ""
+        filename = hashlib.blake2s(os.fsencode(key), digest_size=16).hexdigest() + ".json"
+        path = safe_real_child_path(self.library, os.path.join(self.cache_directory, filename))
+        payload = json.dumps(signature, separators=(",", ":")).encode("ascii")
+        return path, hashlib.blake2s(payload, digest_size=16).hexdigest()
+
+    def _remember(self, key, signature, digest, checked_at):
+        with self.lock:
+            if len(self.entries) >= 5000:
+                self.entries.clear()
+            self.entries[key] = (signature, digest, checked_at)
+
+    def sha256(self, path: str, *, fresh=False, ignore_bytecode=False) -> str:
         key = os.path.normcase(os.path.abspath(path))
-        before = self._tree_signature(path)
+        before = self._tree_signature(path, ignore_bytecode=ignore_bytecode)
         if before is None:
             return ""
+        # Keep scan and publication digests separate when they may cover different files.
+        if ignore_bytecode and any(row[0].endswith("__pycache__/") for row in before):
+            key += ":inspection"
+        max_age = self.INSPECTION_MAX_AGE if ignore_bytecode and len(before) >= self.DISK_THRESHOLD else self.MAX_AGE
+        now = time.time()
         with self.lock:
             old = self.entries.get(key)
-            if old and old[0] == before:
+            if not fresh and old and old[0] == before and 0 <= now - old[2] < max_age:
                 return old[1]
-        digest = get_tree_sha256(path)
-        after = self._tree_signature(path)
-        if after == before:
-            with self.lock:
-                if len(self.entries) >= 5000:
-                    self.entries.clear()
-                self.entries[key] = (before, digest)
+        cache_path, fingerprint = self._disk_entry(key, before)
+        if cache_path and not fresh:
+            saved = load_json_file(cache_path, {})
+            if isinstance(saved, dict) and saved.get("signature") == fingerprint:
+                digest = saved.get("hash")
+                checked_at = saved.get("checked_at")
+                if (isinstance(digest, str) and len(digest) == 64
+                        and all(c in "0123456789abcdef" for c in digest)
+                        and isinstance(checked_at, (int, float))
+                        and now - max_age < checked_at <= now):
+                    self._remember(key, before, digest, checked_at)
+                    return digest
+        digest = get_tree_sha256(path, ignore_bytecode=True) if ignore_bytecode else get_tree_sha256(path)
+        if self._tree_signature(path, ignore_bytecode=ignore_bytecode) == before:
+            self._remember(key, before, digest, now)
+            if cache_path:
+                try:
+                    atomic_write_json(cache_path, {
+                        "signature": fingerprint, "hash": digest, "checked_at": now,
+                    })
+                except OSError:
+                    pass  # Read-only libraries still benefit from the in-memory cache.
         return digest
 
 
-def get_tree_sha256(path: str, cache=None) -> str:
-    if isinstance(cache, TreeHashCache):
-        return cache.sha256(path)
-    digest = hashlib.sha256()
-    if os.path.isfile(path):
-        with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+_PREFETCH_BYTES = 512 * 1024
+
+
+def _tree_files(path, *, ignore_bytecode=False):
+    """Keep the historical manifest order: sorted files, then sorted subtrees."""
     for root, dirs, files in os.walk(path):
         dirs[:] = sorted(item for item in dirs if item != "__MACOSX")
+        relative_dir = os.path.relpath(root, path)
+        prefix = "" if relative_dir == "." else normalize_relative_path(relative_dir) + "/"
         for filename in sorted(files):
-            full_path = os.path.join(root, filename)
-            relative = normalize_relative_path(os.path.relpath(full_path, path))
-            digest.update(relative.encode("utf-8"))
-            with open(full_path, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
+            if ignore_bytecode and _python_bytecode(prefix, filename):
+                continue
+            relative = normalize_relative_path(prefix + filename).encode("utf-8")
+            yield relative, os.path.join(root, filename)
+
+
+def _prefetch_tree_files(batch):
+    results = []
+    remaining = _PREFETCH_BYTES
+    for relative, filename in batch:
+        data = None
+        size = os.path.getsize(filename)
+        if size <= remaining:
+            with open(filename, "rb") as handle:
+                # A file may grow between stat and open. Limit the read too.
+                chunk = handle.read(size + 1)
+                if len(chunk) <= size:
+                    data = chunk
+                    remaining -= len(chunk)
+        results.append((relative, filename, data))
+    return results
+
+
+def get_tree_sha256(path: str, cache=None, *, ignore_bytecode=False) -> str:
+    if isinstance(cache, TreeHashCache):
+        return cache.sha256(path, ignore_bytecode=ignore_bytecode)
+    digest = hashlib.sha256()
+    # Individual files and oversized assets are always streamed.
+    buffer = memoryview(bytearray(128 * 1024))
+
+    def update_file(filename):
+        with open(filename, "rb", buffering=0) as handle:
+            while size := handle.readinto(buffer):
+                digest.update(buffer[:size])
+
+    if os.path.isfile(path):
+        update_file(path)
+        return digest.hexdigest()
+    # Share 512 KiB among each batch's files so medium images can be read
+    # concurrently with tiny assets. Keep ordered reads bounded to 16 batches.
+    files = _tree_files(path, ignore_bytecode=ignore_bytecode)
+    for batch in ordered_asset_batches(files, _prefetch_tree_files, batch_size=8):
+        for relative, filename, data in batch:
+            digest.update(relative)
+            if data is None:
+                update_file(filename)
+            else:
+                digest.update(data)
     return digest.hexdigest()

@@ -145,7 +145,7 @@ class AgentChangesApiMixin:
             atomic_write_text(target, content)
             self._register_library_entry(
                 resolved["owner"],
-                source="skillops-agent",
+                source="skillops-agent" if target_exists else "agent-created",
             )
         except Exception as error:
             rollback_errors = []

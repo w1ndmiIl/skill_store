@@ -10,7 +10,7 @@ function harness(){
  getCanonicalCategory:s=>s.category,getLocalizedCategory:c=>c,getSmartEmojiAndTags:()=>({emoji:'📌',tags:[]}),getSkillListIcon:()=> 'pin',
  getProjectRowContext:()=>({activeProj:{},statusMap:{},managedSkills:new Set(),detachedSkills:new Set()}),
  getSkillRowState:()=>({statusHTML:'',isChecked:false,isPartiallyChecked:false}),tagTranslations:{zh:{}},escapeHtml:s=>String(s??''),locales:{zh:{btnEditSkill:'Edit'}}});
- vm.runInContext(extract('buildDisplaySkills'),c);vm.runInContext(extract('renderSkillsGrid'),c);return c;
+ vm.runInContext(extract('buildDisplaySkills'),c);vm.runInContext(extract('descriptionTooltip'),c);vm.runInContext(extract('renderSkillsGrid'),c);return c;
 }
 test('project rules are first in the project and absent from the global library',()=>{const c=harness();assert.equal(c.buildDisplaySkills()[0].project_rules,true);assert.equal(c.skills.length,1);c.currentProjectPath=null;assert.equal(c.buildDisplaySkills().length,1);assert.equal(c.buildDisplaySkills()[0].filename,'normal.md');});
 test('fixed rules remain first after sorting and never expose enable or delete controls',()=>{const c=harness();c.renderSkillsGrid();const row=c.cardsGrid.children[0];assert.equal(row.dataset.filename,'@project-rules:AGENTS.md');assert.ok(row.innerHTML.includes('当前项目的固定开发规约'));assert.ok(!row.innerHTML.includes('js-toggle-skill'));assert.ok(!row.innerHTML.includes('js-delete-skill'));assert.equal(c.navSkillCount.textContent,1);});

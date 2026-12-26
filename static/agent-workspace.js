@@ -100,6 +100,7 @@ function refreshAgentWorkspaceLabels() {
   renderAgentSessionOverview();
 }
 function friendlyAgentTool(name) {
+  if(name==='select_project_rule')return uiText('筛选项目关键约定','Select lasting project conventions');
   const labels={search_skills:['搜索技能','Search Skills'],inspect_skill:['阅读技能正文','Read Skill'],audit_skill_library:['检查技能库','Audit library'],draft_skill_change:['预览技能修改','Preview changes'],apply_skill_change:['保存技能修改','Save changes'],preview_project_sync:['预览项目同步','Preview sync'],apply_project_sync:['应用项目同步','Apply sync'],web_research:['检索资料','Research'],preview_remote_skill_install:['预览远程技能','Preview remote Skill'],apply_remote_skill_install:['安装远程技能','Install remote Skill'],preview_remote_skill_collection:['预览技能集合','Preview collection'],apply_remote_skill_collection:['安装技能集合','Install collection'],search_skillhub_catalog:['搜索官方目录','Search catalog'],preview_skillhub_catalog_install:['预览目录安装','Preview catalog install'],apply_skillhub_catalog_install:['应用目录安装','Apply catalog install']};
   return labels[name]?.[currentLanguage==='zh'?0:1]||name;
 }

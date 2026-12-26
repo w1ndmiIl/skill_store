@@ -114,6 +114,77 @@ class DisplaySummaryTests(unittest.TestCase):
             self.assertIn("生成图表", child["display_description"])
         self.post.assert_not_called()
 
+    def test_english_prose_with_chinese_triggers_gets_a_real_local_summary(self):
+        source = ("Create or improve a Chinese academic PPTX from a scientific paper or research reading notes, "
+                  "with source figures and speaker notes. Use for 论文做PPT、文献汇报、组会PPT.")
+        self.assertFalse(has_chinese_description(source))
+        self.assertFalse(has_chinese_description("Review code. Keywords: 审查代码"))
+        self.assertTrue(has_chinese_description("使用 PyTorch Lightning 和 CUDA 训练模型。"))
+        basic = {"description": "Create scientific figures in Python or R. Use for 论文配图。"}
+        apply_local_summary(basic)
+        self.assertEqual(basic["display_description"], "用 Python 或 R 创建科研图表。")
+        nominal = {"description": "本技能用于 Excel。"}
+        apply_local_summary(nominal)
+        self.assertNotIn("display_description", nominal)
+        path = self.package(self.root, "talk", source)
+        preview = self.api.preview_skill_import(str(path.parent))
+        self.assertIn("逐页讲稿", preview["display_description"])
+        self.assertNotIn("Use for", preview["display_description"])
+        self.assertTrue(self.api.apply_skill_import(preview["token"])["ok"])
+        item = self.api.get_skills()[0]
+        self.assertEqual(item["display_description"], preview["display_description"])
+        self.assertEqual(item["description"], source)
+        self.assertIsNotNone(self.api._description_candidate(str(self.library), "talk", {}))
+        self.post.assert_not_called()
+
+    def test_concise_display_skips_trigger_lists_without_losing_restrictions(self):
+        summary = "根据研究问题和实验结果撰写项目报告，标明证据来源。"
+        examples = "当用户要求整理以下内容时使用。" + "课程作业、开题报告、项目总结等。" * 4
+        path = self.package(self.root, "draft", "本技能用于" + summary + examples)
+        original = path.read_bytes()
+        preview = self.api.preview_skill_import(str(path.parent))
+        self.assertEqual(preview["display_description"], summary)
+        self.assertTrue(self.api.apply_skill_import(preview["token"])["ok"])
+        self.assertEqual(self.api.get_skills()[0]["display_description"], summary)
+        self.assertEqual((self.library / "draft/SKILL.md").read_bytes(), original)
+        restricted = {"description": summary + examples + "仅供内部使用，禁止公开发布。"}
+        apply_local_summary(restricted)
+        self.assertIn("禁止公开发布", restricted.get("display_description", restricted["description"]))
+        self.post.assert_not_called()
+
+    def test_compatible_display_fields_survive_catalog_and_description_queue(self):
+        nested = ("metadata:\n  title: 实验报告\n  category: 科研学术\n"
+                  "  emoji: 🧪\n  tags: [实验, 报告]\n")
+        path = self.package(self.library, "report", "Generate reports from CSV files.", nested)
+        row = self.api.get_skills()[0]
+        self.assertEqual((row["title"], row["emoji"], row["tags"], row["category"]),
+                         ("实验报告", "🧪", ["实验", "报告"], "科研学术"))
+        signature, fields = self.api._description_candidate(str(self.library), "report", {})
+        self.assertEqual(signature, self.api._display_metadata_signature(row))
+        self.assertEqual(fields["title"], "实验报告")
+        self.package(self.library, "report", "Generate reports.", "title: 原始标题\ncategory: 原始分类\n" + nested)
+        row = self.api.get_skills()[0]
+        self.assertEqual((row["title"], row["category"]), ("原始标题", "原始分类"))
+        self.assertIn("  title: 实验报告", path.read_text(encoding="utf8"))
+
+    def test_bilingual_preview_keeps_chinese_for_the_chinese_ui(self):
+        source = "整理实验结果，生成中文报告。"
+        path = self.package(self.root, "report", source)
+        self.api.ai_display_translation = True
+        self.post.side_effect = None
+        self.post.return_value = mock.Mock(status_code=200, json=lambda: {
+            "choices": [{"message": {"content": '{"title":"Report","description":"Create a research report."}'}}]})
+        preview = self.api.preview_skill_import(str(path.parent))
+        self.assertEqual(preview["display_language"], "zh")
+        self.assertEqual(preview["display_description"], source)
+        self.assertTrue(self.api.apply_skill_import(preview["token"])["ok"])
+        self.api.language = "en"
+        translated = self.api.get_skills()[0]
+        self.assertEqual(translated["display_description"], "Create a research report.")
+        self.assertEqual(translated["display_description_source"], "ai")
+        self.assertEqual(translated["description"], source)
+        self.post.assert_called_once()
+
     def test_background_batch_is_bound_to_committed_metadata_not_scans(self):
         api = self.api
         api.ai_display_translation = True
@@ -140,6 +211,8 @@ class DisplaySummaryTests(unittest.TestCase):
         self.assertNotIn(str(self.library), payload)
         skills = {s["filename"]: s for s in api.get_skills()}
         self.assertEqual(skills["alpha"]["display_description"], "分析应用日志，定位异常。")
+        self.assertEqual(skills["alpha"]["display_description_source"], "ai")
+        self.assertIn("动作、处理对象和结果", self.post.call_args.kwargs["json"]["messages"][0]["content"])
         self.assertEqual(skills["beta"]["display_description"], "分析日志。")
         self.assertEqual(api.complete_import_descriptions()["updated"], 0)
         self.assertNotIn("定位异常", (self.library / "alpha" / "SKILL.md").read_text(encoding="utf-8"))

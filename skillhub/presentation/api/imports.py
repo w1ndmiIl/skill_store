@@ -8,7 +8,7 @@ import uuid
 
 import webview
 
-from skillhub.domain.display_summary import apply_local_summary
+from skillhub.domain.display_summary import apply_local_summary, has_chinese_description
 from skillhub.domain.imports import (
     SKILL_IMPORT_AI_COLLECTION_MAX_ITEMS,
     SKILL_IMPORT_MAX_TOTAL_BYTES,
@@ -38,17 +38,24 @@ class ImportsApiMixin(ImportCommitApiMixin):
         is_collection = result["kind"] == "collection"
         kind = "standard" if is_collection else result["kind"]
         for item in result["collection_items"] if is_collection else [result]:
-            if item.get("action") == "duplicate" or item.get("display_localization"):
+            if item.get("action") == "duplicate":
+                continue
+            if item.get("display_localization") and item.get("display_language") == "zh":
+                item["display_description_source"] = "ai"
                 continue
             metadata = self._import_entry_metadata(item["adapted_path"], kind)
             apply_local_summary(metadata)
             if kind == "standard":
                 prefer_package_description(metadata, item["adapted_path"])
-            if metadata.get("display_description"):
+            description = metadata.get("display_description") or metadata.get("description")
+            if has_chinese_description(description):
+                # A Chinese source may have just been translated to English. Preview
+                # the Chinese text while still saving the English translation.
                 item.update({
                     "display_language": "zh",
-                    "display_description": metadata["display_description"],
-                    "display_description_source": metadata["display_description_source"],
+                    "display_title": metadata.get("title", "") if item.get("display_language") == "en" else "",
+                    "display_description": description,
+                    "display_description_source": metadata.get("display_description_source", "author"),
                 })
 
     def preview_skill_import(self, source_path: str, replace_active_name="") -> dict:
@@ -455,11 +462,7 @@ class ImportsApiMixin(ImportCommitApiMixin):
         source = safe_real_child_path(self.skills_dir, filename)
         if not source or not os.path.exists(source):
             return {"error": "Skill does not exist"}
-        scan = self.scan_unregistered_skills()
-        unknown_names = {
-            item.get("filename") for item in scan.get("skills", [])
-        }
-        if filename not in unknown_names:
+        if not self._scan_unregistered(only=filename)["skills"]:
             return {"error": "Skill is already registered"}
         return self.preview_skill_import(
             source,

@@ -16,43 +16,36 @@ from skillhub.domain.catalog import (
     upsert_metadata,
 )
 from skillhub.domain.naming import normalize_relative_path
+from skillhub.domain.project_rules import ensure_rules
 from skillhub.infrastructure.filesystem import (
     atomic_copy_file,
     atomic_write_json,
     atomic_write_text,
     get_bytes_md5,
     get_file_md5,
-    FileHashCache,
     load_json_file,
     safe_real_child_path,
 )
-from skillhub.infrastructure.sync_status import (
-    SYNC_STATE_DIR,
-)
-
-
+from skillhub.infrastructure.sync_status import SYNC_STATE_DIR, existing_standard_resources
 from skillhub.infrastructure.json_store import file_lock
-from skillhub.infrastructure.sync_preview import build_sync_preview
+from skillhub.infrastructure.sync_preview import build_sync_preview, sync_target_path
 from skillhub.infrastructure.skill_resources import walk_skill_resources
 from skillhub.infrastructure.sync_backups import BackupReader, BackupWriter, locate_backup, migrate_legacy_backups
 from skillhub.infrastructure.skill_reference import (
-    LARGE_SKILL_FILE_COUNT, REFERENCE_MANIFEST, build_skill_reference,
-    skill_inventory,
+    LARGE_SKILL_FILE_COUNT, REFERENCE_MANIFEST, build_skill_reference, skill_inventory,
 )
+from .project_updates import ProjectUpdatesApiMixin
 
 
-class ProjectSyncApiMixin:
+class ProjectSyncApiMixin(ProjectUpdatesApiMixin):
     """Plan and apply project synchronization with rollback and undo."""
-
-
-
-
 
     def _collect_desired_sync_files(
         self, project_path: str, enabled_skills: list, *, global_skills=None,
         existing_only=False, reference_records=None, reference_guards=None,
         source_hash_cache=None, md5_cache=None, collect_metadata=True,
-        use_metadata_cache=False,
+        use_metadata_cache=False, skip_existing_keys=None, preview_dirs=None,
+        collect_index=True,
     ):
         parse_meta = (
             self._cached_skill_metadata
@@ -84,7 +77,9 @@ class ProjectSyncApiMixin:
         ):
             relative_path = normalize_relative_path(relative_path)
             if existing_only:
-                target = safe_real_child_path(project_path, relative_path)
+                if skip_existing_keys and relative_path.casefold() in skip_existing_keys:
+                    return
+                target = sync_target_path(project_path, relative_path, preview_dirs)
                 if not target or not os.path.isfile(target):
                     return
             if relative_path.lower().startswith(normalize_relative_path(SYNC_STATE_DIR).lower() + "/"):
@@ -125,7 +120,8 @@ class ProjectSyncApiMixin:
                 continue
 
             if skill.get("folder_kind") == "standard":
-                if existing_only and not os.path.isdir(os.path.join(project_path, ".agent", "skills", filename)):
+                base = os.path.join(".agent", "skills", filename)
+                if existing_only and not os.path.isdir(os.path.join(project_path, base)):
                     continue
                 skill_path = os.path.join(source_root, "SKILL.md")
                 if not os.path.isfile(skill_path):
@@ -147,7 +143,6 @@ class ProjectSyncApiMixin:
                             reference_records[filename] = record
                         if reference_guards is not None:
                             reference_guards[filename] = inventory["file_info"]
-                        base = os.path.join(".agent", "skills", filename)
                         add_desired(os.path.join(base, "SKILL.md"), filename, content=content)
                         add_desired(os.path.join(base, REFERENCE_MANIFEST), filename,
                                     content=json.dumps(record, ensure_ascii=False, indent=2) + "\n")
@@ -160,19 +155,11 @@ class ProjectSyncApiMixin:
                             ):
                                 add_desired(os.path.join(base, relative), filename, source=source)
                         continue
-                for root, dirs, files in walk_skill_resources(source_root):
-                    for item in files:
-                        source = os.path.join(root, item)
-                        relative_path = normalize_relative_path(
-                            os.path.relpath(source, source_root)
-                        )
-                        add_desired(
-                            os.path.join(
-                                ".agent", "skills", filename, relative_path
-                            ),
-                            filename,
-                            source=source,
-                        )
+                    for relative, source in inventory["files"]:
+                        add_desired(os.path.join(base, relative), filename, source=source)
+                else:
+                    for relative, source in existing_standard_resources(source_root, project_path, base):
+                        add_desired(relative, filename, source=source)
                 continue
 
             readme_path = os.path.join(source_root, "README.md")
@@ -274,24 +261,30 @@ class ProjectSyncApiMixin:
                 metadata["is_dir"] = False
                 upsert_metadata(active_metadata, self._skill_metadata_for_index(metadata))
 
-        if collect_metadata:
-            agents_path = os.path.join(project_path, "AGENTS.md")
+        if collect_metadata and collect_index:
+            agents_path = safe_real_child_path(project_path, "AGENTS.md")
+            if not agents_path:
+                raise ValueError("Unsafe project path: AGENTS.md")
             existing_agents = ""
             if os.path.isfile(agents_path):
                 # A failed read must never turn a project's rules into an empty document.
-                with open(agents_path, "r", encoding="utf-8") as handle:
+                with open(agents_path, "r", encoding="utf-8", newline="") as handle:
                     existing_agents = handle.read()
             managed_section = build_agents_managed_section(active_metadata, self.language)
-            agents_content = merge_agents_managed_section(existing_agents, managed_section)
+            with_rules = ensure_rules(existing_agents, self.language)
+            agents_content = merge_agents_managed_section(with_rules, managed_section)
             add_desired(
                 "AGENTS.md",
                 "__agents_index__",
                 content=agents_content,
                 merge_safe=True,
             )
+            if "AGENTS.md" in desired:
+                desired["AGENTS.md"]["adds_project_rules"] = with_rules != existing_agents
         return desired, active_metadata, source_collision_keys
 
-    def _build_sync_plan(self, project_path: str, enabled_skills: list, *, for_preview=False) -> dict:
+    def _build_sync_plan(self, project_path: str, enabled_skills: list, *, for_preview=False,
+                         updated_only=False) -> dict:
         registered_path = self._registered_project_path(project_path)
         if not registered_path or not os.path.isdir(registered_path):
             return {"error": "Project path is not registered or does not exist"}
@@ -312,11 +305,8 @@ class ProjectSyncApiMixin:
                 return {"error": f"共享 Skill 来源不可用 / Shared Skill source unavailable: {filename} ({reference.get('source_root', '')})"}
         references = {}
         reference_guards = {}
-        source_hash_cache = None
-        if for_preview:
-            source_hash_cache = getattr(self, "_project_status_hash_cache", None)
-            if source_hash_cache is None:
-                source_hash_cache = self._project_status_hash_cache = FileHashCache()
+        source_hash_cache = self._project_hash_cache() if for_preview else None
+        preview_dirs = {} if for_preview else None
         try:
             desired, active_metadata, source_collision_keys = self._collect_desired_sync_files(
                 registered_path, effective_enabled, global_skills=global_skills,
@@ -324,6 +314,7 @@ class ProjectSyncApiMixin:
                 reference_guards=reference_guards, source_hash_cache=source_hash_cache,
                 md5_cache=source_hash_cache,
                 use_metadata_cache=for_preview,
+                collect_index=not updated_only,
             )
         except (OSError, ValueError) as error:
             return {"error": str(error)}
@@ -338,7 +329,7 @@ class ProjectSyncApiMixin:
         }
 
         for relative_path, spec in desired.items():
-            target = safe_real_child_path(registered_path, relative_path)
+            target = sync_target_path(registered_path, relative_path, preview_dirs)
             if not target:
                 return {"error": f"Unsafe project path: {relative_path}"}
             if os.path.isdir(target):
@@ -387,20 +378,11 @@ class ProjectSyncApiMixin:
                 "spec": spec,
             })
 
-        change_keys = {
-            item["path"].casefold()
-            for item in changes
-        }
-        previous_keys = {
-            relative_path.casefold()
-            for relative_path in previous_files
-        }
-        preserved_keys = {
-            relative_path.casefold()
-            for relative_path in preserved_files
-        }
+        known_keys = set(desired_keys) | set(previous_by_key)
+        known_keys.update(path.casefold() for path in preserved_files)
         enabled_set = set(effective_enabled)
-        disabled_filenames = [
+        # An upstream update only touches explicitly requested, already managed owners.
+        disabled_filenames = [] if updated_only else [
             skill.get("filename", "")
             for skill in global_skills
             if skill.get("filename")
@@ -413,6 +395,8 @@ class ProjectSyncApiMixin:
                 disabled_filenames,
                 global_skills=global_skills,
                 existing_only=True,
+                skip_existing_keys=known_keys,
+                preview_dirs=preview_dirs,
                 md5_cache=source_hash_cache,
                 collect_metadata=False,
             )
@@ -422,14 +406,7 @@ class ProjectSyncApiMixin:
             if not filename or filename == "__agents_index__":
                 continue
             path_key = relative_path.casefold()
-            if (
-                path_key in change_keys
-                or path_key in previous_keys
-                or path_key in preserved_keys
-                or path_key in desired_keys
-            ):
-                continue
-            target = safe_real_child_path(registered_path, relative_path)
+            target = sync_target_path(registered_path, relative_path, preview_dirs)
             if not target or not os.path.isfile(target):
                 continue
             current_hash = get_file_md5(target, source_hash_cache)
@@ -459,12 +436,13 @@ class ProjectSyncApiMixin:
                 "requires_bundle_authorization": False,
                 "spec": None,
             })
-            change_keys.add(path_key)
 
         for relative_path, previous in previous_files.items():
+            if updated_only and previous.get("owner") not in enabled_set:
+                continue
             if relative_path.casefold() in desired_keys:
                 continue
-            target = safe_real_child_path(registered_path, relative_path)
+            target = sync_target_path(registered_path, relative_path, preview_dirs)
             if not target or not os.path.isfile(target):
                 continue
             current_hash = get_file_md5(target, source_hash_cache)
@@ -509,6 +487,11 @@ class ProjectSyncApiMixin:
     def _public_sync_preview(self, plan: dict) -> dict:
         return build_sync_preview(plan)
 
+    def preview_sync_summary(self, project_path, enabled_skills):
+        """Return just the live selection counts without serializing an approval plan."""
+        plan = self._build_sync_plan(project_path, enabled_skills, for_preview=True)
+        return build_sync_preview(plan, summary_only=True)
+
     def preview_sync(self, project_path, enabled_skills):
         """Return a read-only synchronization plan."""
         return self._public_sync_preview(self._build_sync_plan(project_path, enabled_skills, for_preview=True))
@@ -551,6 +534,10 @@ class ProjectSyncApiMixin:
     ):
         """Apply a previewed synchronization plan with backup and ownership tracking."""
         plan = self._build_sync_plan(project_path, enabled_skills)
+        return self._apply_sync_plan(plan, enabled_skills, allow_conflicts, preview_token, allow_bundle_files)
+
+    def _apply_sync_plan(self, plan, enabled_skills, allow_conflicts=False,
+                         preview_token="", allow_bundle_files=False):
         preview = self._public_sync_preview(plan)
         if preview.get("error"):
             return preview
@@ -602,6 +589,8 @@ class ProjectSyncApiMixin:
                 target = safe_real_child_path(project_path, item["path"])
                 if not target:
                     raise OSError(f"Unsafe project path: {item['path']}")
+                if item["action"] == "add" and os.path.lexists(target):
+                    raise OSError(f"Project file appeared during synchronization: {item['path']}")
                 change = {
                     "path": item["path"],
                     "action": item["action"],
@@ -663,6 +652,8 @@ class ProjectSyncApiMixin:
                 },
                 "preserved_files": preserved_manifest,
             }
+            if plan.get("updated_owners"):
+                new_manifest = self._merge_updated_manifest(plan, new_manifest)
             transaction = {
                 "version": 1,
                 "id": transaction_id,

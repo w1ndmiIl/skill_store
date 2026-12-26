@@ -140,7 +140,8 @@ class ImportCommitApiMixin:
             })
             atomic_write_json(paths["catalog"], catalog)
             for name in names:
-                self._register_library_entry(name, source="collection-import" if manifest["kind"] == "collection"
+                self._register_library_entry(name, source="remote-collection" if manifest.get("remote_source")
+                                             else "collection-import" if manifest["kind"] == "collection"
                                              else "direct-optimized" if manifest.get("replace_existing") else "imported")
             collection = self._upsert_skill_collection(manifest.get("source_name", ""), [*names, *duplicates]) if manifest["kind"] == "collection" else None
         except Exception as error:

@@ -44,6 +44,19 @@ test('inspection queue renders a completed skip without another skip button',()=
  assert.equal(footer.textContent,'已完成 1 / 1');
  assert.equal(body.children[0].children.some(child=>child.tag==='button'&&child.label==='跳过'),false);
 });
+test('inspection queue renders local or AI descriptions as text only in the active language',()=>{
+ const body={children:[],replaceChildren(){this.children=[];},append(item){this.children.push(item);}};
+ const c=vm.createContext({toolBusy:false,toolKind:'inspection',currentLanguage:'zh',inspectionRunning:false,
+   inspectionInspectButton:null,inspectionPauseButton:null,toolBody:body,toolFooter:{},uiText:a=>a,
+   inspectionQueue:['local','ai'].map(source=>({filename:source,status:'ready',preview:{display_language:'zh',
+     display_description_source:source,display_description:'提取 <paper> 中的图表。'}})),
+   document:{createElement:tag=>({tag,children:[],setAttribute(){},append(...items){this.children.push(...items);}})},
+   toolButton:()=>({})});
+ vm.runInContext(extract('drawQueue'),c);c.drawQueue();
+ for(const row of body.children)assert.equal(row.children[1].children[0].textContent,'提取 <paper> 中的图表。');
+ c.currentLanguage='en';c.drawQueue();
+ for(const row of body.children)assert.equal(row.children[1].children.length,0);
+});
 test('keeping selected items acknowledges their scanned hashes',async()=>{
  const calls=[];const c=vm.createContext({toolBusy:false,toolCloseRequested:false,inspectionQueue:[],drawQueue:()=>{},fetchSkills:async()=>{},window:{pywebview:{api:{
   acknowledge_unregistered_skill:async(...args)=>{calls.push(args);return{ok:true};}
@@ -165,4 +178,22 @@ test('workspace modal can close during a mutation without releasing its write lo
   toolModal:{},deactivateModal:()=>closed=true,showToast(){},uiText:a=>a});
  vm.runInContext(extract('closeWorkspaceTool'),c);c.closeWorkspaceTool();
  assert.equal(closed,true);assert.equal(c.toolBusy,true);assert.equal(c.toolCloseRequested,true);
+});
+
+test('sorting checks each collection once and reuses order for search and pagination', () => {
+  const {c,sort} = projectSortContext();
+  let visits = 0;
+  const children = Array.from({length: 500}, () => ({
+    get filename() { visits++; return 'unused'; }
+  }));
+  const items = [{filename:'kit',is_collection:true,collection_members:children},
+    {filename:'a'}, {filename:'z'}, {filename:'b'}, {filename:'q'}];
+  const sorted = c.workspaceFilterSkills(items);
+  assert.equal(visits, children.length);
+  c.searchInput.value = 'z';
+  assert.equal(c.workspaceFilterSkills(items), sorted);
+  assert.equal(visits, children.length);
+  sort.value = 'modified';
+  assert.notEqual(c.workspaceFilterSkills(items), sorted);
+  assert.equal(visits, children.length * 2);
 });

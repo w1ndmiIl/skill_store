@@ -43,7 +43,7 @@ class GlobalTargetPathsMixin:
             "availability": {},
             "target_dirs": {},
             "target_entries": {},
-            "realpaths": {},
+            "adapter_entries": {},
         }
         local.batch = batch
         try:
@@ -105,21 +105,15 @@ class GlobalTargetPathsMixin:
         return batch["export_entries"]
 
     def _batch_safe_real_child_path(self, root: str, child: str) -> str:
-        target = safe_child_path(root, child)
-        if not target:
-            return ""
         batch = self._current_global_state_batch()
-        if (
-            batch is not None
-            and os.sep not in child
-            and "/" not in child
-            and not os.path.lexists(target)
-        ):
-            realpaths = batch["realpaths"]
-            root_key = os.path.normcase(os.path.abspath(root))
-            if root_key not in realpaths:
-                realpaths[root_key] = os.path.normcase(os.path.realpath(root))
-            return target
+        if batch is not None and os.sep not in child and "/" not in child:
+            # Most adapters do not exist. Read each root once instead of
+            # probing every possible client path for every collection member.
+            entries = batch["adapter_entries"]
+            if root not in entries:
+                entries[root] = self._scan_dir_entry_names(root)
+            if entries[root] is not None and child.casefold() not in entries[root]:
+                return safe_child_path(root, child)
         return safe_real_child_path(root, child)
 
     def _cached_portable_name(self, skill_file: str, entry_name: str) -> str:
@@ -287,10 +281,9 @@ class GlobalTargetPathsMixin:
         digest = hashlib.sha256(filename.encode("utf-8")).hexdigest()[:8]
         return f"skillhub-{ascii_slug[:40].strip('-')}-{digest}"
 
-    def _codex_global_skill_descriptor(self, filename: str, source="") -> dict:
-        """Resolve any executable Skill format to a Codex package descriptor."""
-        parent = ""
-        if filename.startswith("@bundle:"):
+    def _codex_global_skill_descriptor(self, filename: str, source="", parent="") -> dict:
+        """Resolve a Skill, reusing bundle paths already verified by the listing."""
+        if filename.startswith("@bundle:") and not (source and parent):
             virtual = self._resolve_virtual_skill(filename)
             source = virtual.get("path", "")
             parent = virtual.get("parent", "")
@@ -371,15 +364,17 @@ class GlobalTargetPathsMixin:
 
     def _get_tree_hash_cache(self) -> TreeHashCache:
         cache = getattr(self, "_tree_hash_cache", None)
-        if cache is None:
-            cache = self._tree_hash_cache = TreeHashCache()
+        if cache is None or cache.library != os.path.normcase(os.path.abspath(self.skills_dir)):
+            cache = self._tree_hash_cache = TreeHashCache(
+                self.skills_dir, os.path.join(SKILL_LIBRARY_STATE_DIR, "cache", "trees")
+            )
         return cache
 
-    def _codex_global_source_hash(self, descriptor: dict) -> str:
+    def _codex_global_source_hash(self, descriptor: dict, *, for_write=False) -> str:
         source_root = descriptor.get("source_root", "")
         if not source_root or not os.path.exists(source_root):
             return ""
-        return get_tree_sha256(source_root, self._get_tree_hash_cache())
+        return get_tree_sha256(source_root, None if for_write else self._get_tree_hash_cache())
 
     @staticmethod
     def _global_target_entry_name(descriptor: dict, target_id: str) -> str:
@@ -543,9 +538,9 @@ class GlobalTargetPathsMixin:
                 state["status"] = "outdated"
         return state
 
-    def _codex_global_skill_state(self, filename: str, source="") -> dict:
+    def _codex_global_skill_state(self, filename: str, source="", virtual_parent="") -> dict:
         """Describe aggregate state across configured global Skill targets."""
-        descriptor = self._codex_global_skill_descriptor(filename, source)
+        descriptor = self._codex_global_skill_descriptor(filename, source, virtual_parent)
         compatible = bool(descriptor)
         state = {
             "codex_global_compatible": compatible,

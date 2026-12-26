@@ -5,12 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SkillHub</title>
   <link rel="icon" type="image/png" href="app-icon.png">
-  <link rel="stylesheet" href="index.css?v=3.7.0-apple">
+  <link rel="stylesheet" href="index.css?v=3.7.0-neutral">
   <script src="lucide.min.js"></script>
   <script src="marked.min.js"></script>
   <link rel="stylesheet" href="workspace-tools.css">
+  <link rel="stylesheet" href="skill-updates.css">
   <link rel="stylesheet" href="project-profile.css">
   <link rel="stylesheet" href="agent-workspace.css">
+  <link rel="stylesheet" href="select.css">
+  <link rel="stylesheet" href="skill-origin.css">
 </head>
 <body>
   <div class="app-container">
@@ -80,6 +83,10 @@
           <p id="current-project-desc">浏览、维护并组合可复用的本地开发规范</p>
         </div>
         <div class="header-actions">
+          <button type="button" class="btn btn-secondary header-action" id="btn-skill-updates" aria-haspopup="dialog">
+            <i data-lucide="cloud-download" aria-hidden="true"></i>
+            <span id="update-label">技能更新</span><span id="update-badge" hidden></span>
+          </button>
           <button class="btn btn-secondary header-action" onclick="handleImportSkill()" id="btn-import-skill">
             <i data-lucide="download" aria-hidden="true"></i>
             导入
@@ -171,10 +178,10 @@
         <i data-lucide="globe-2" aria-hidden="true"></i>发布到全局目标
       </button>
       <button class="btn btn-secondary" id="skill-detail-edit">
-        <i data-lucide="pencil" aria-hidden="true"></i>编辑源码
+        <i data-lucide="pencil" aria-hidden="true"></i><span>编辑源码</span>
       </button>
       <button class="btn btn-quiet-danger" id="skill-detail-delete">
-        <i data-lucide="trash-2" aria-hidden="true"></i>移至回收区
+        <i data-lucide="trash-2" aria-hidden="true"></i><span>移至回收区</span>
       </button>
     </footer>
   </aside>
@@ -355,7 +362,7 @@
       <div class="collection-members-list" id="collection-members-list"></div>
       <footer class="modal-header collection-modal-footer">
         <span id="collection-modal-hint">停用子技能不会删除文件；下次同步时生效。</span>
-        <button class="btn btn-secondary" onclick="closeCollectionModal()">关闭</button>
+        <button class="btn btn-secondary" id="collection-modal-close" onclick="closeCollectionModal()">关闭</button>
       </footer>
     </div>
   </div>
@@ -375,7 +382,7 @@
             <label for="collection-editor-search" id="collection-editor-members-label">成员</label>
             <input type="search" id="collection-editor-search" placeholder="搜索成员…" oninput="renderCollectionEditorNavigation()">
           </div>
-          <nav id="collection-editor-members" aria-label="集合成员"></nav>
+          <nav id="collection-editor-members" aria-labelledby="collection-editor-members-label"></nav>
         </aside>
         <main class="collection-editor-content">
           <div class="collection-editor-context"><span id="collection-editor-scope"></span><h3 id="collection-editor-heading"></h3><p id="collection-editor-description"></p></div>
@@ -388,11 +395,11 @@
           </section>
           <section class="collection-editor-section" id="collection-editor-shared-section">
             <h4 id="collection-editor-shared-heading">共同要求</h4><p id="collection-editor-shared-hint">保存后应用到所有成员，保留各自原有规则。</p>
-            <textarea id="collection-editor-shared" rows="9" aria-label="集合共同要求" placeholder="例如：默认使用中文；所有结论必须提供可核对的来源。" oninput="stageCollectionEditorRules(this.value)"></textarea>
+            <textarea id="collection-editor-shared" rows="9" aria-labelledby="collection-editor-shared-heading" placeholder="例如：默认使用中文；所有结论必须提供可核对的来源。" oninput="stageCollectionEditorRules(this.value)"></textarea>
           </section>
           <section class="collection-editor-section" id="collection-editor-document-section" hidden>
             <h4 id="collection-editor-document-heading">成员规则</h4><p id="collection-editor-document-hint">只修改当前成员的 Skill 文档。</p>
-            <textarea id="collection-editor-document" rows="16" aria-label="成员规则" spellcheck="false" oninput="stageCollectionEditorDocument(this.value)"></textarea>
+            <textarea id="collection-editor-document" rows="16" aria-labelledby="collection-editor-document-heading" spellcheck="false" oninput="stageCollectionEditorDocument(this.value)"></textarea>
           </section>
         </main>
       </div>
@@ -416,7 +423,7 @@
       </header>
       <div class="modal-body global-target-modal-body">
         <p class="global-target-modal-intro" id="global-target-modal-intro">为这个 Skill 单独选择要同步到的客户端。</p>
-        <div class="global-target-grid" id="skill-global-targets" role="group" aria-label="当前 Skill 的全局目标"></div>
+        <div class="global-target-grid" id="skill-global-targets" role="group" aria-labelledby="global-target-modal-title"></div>
         <div class="settings-inline-note">
           <i data-lucide="info"></i>
           <span id="global-target-modal-note">不勾选任何目标将移除这个 Skill 的全部全局入口。Claude Desktop 选项只生成上传 ZIP。</span>
@@ -431,6 +438,43 @@
     </div>
   </div>
 
+  <div id="skill-updates-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="updates-title" aria-hidden="true" inert>
+    <section class="modal-container updates-panel">
+      <header class="modal-header">
+        <div>
+          <h3 class="modal-title" id="updates-title">技能更新</h3>
+          <span id="updates-status" role="status" aria-live="polite"></span>
+        </div>
+        <div class="modal-header-actions">
+          <button type="button" class="btn btn-secondary" id="updates-check">
+            <i data-lucide="refresh-cw" aria-hidden="true"></i><span></span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-icon modal-close-btn" id="updates-close" aria-label="关闭">
+            <i data-lucide="x" aria-hidden="true"></i>
+          </button>
+        </div>
+      </header>
+      <div class="updates-tools">
+        <div id="updates-filters" role="group" aria-label="筛选"></div>
+        <input type="search" id="updates-search" placeholder="搜索技能或仓库" aria-label="搜索技能或仓库">
+      </div>
+      <details id="updates-sync" hidden>
+        <summary></summary><div id="updates-sync-rows"></div>
+      </details>
+      <div id="updates-list" tabindex="0"></div>
+      <footer class="updates-footer">
+        <div>
+          <button type="button" id="updates-settings"><i data-lucide="settings-2" aria-hidden="true"></i><span></span></button>
+          <span id="updates-note"></span>
+        </div>
+        <div class="modal-header-actions">
+          <button type="button" class="btn btn-secondary" id="updates-select"></button>
+          <button type="button" class="btn btn-primary" id="updates-apply"></button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
   <!-- Settings Modal -->
   <div id="settings-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" aria-hidden="true" inert>
     <div class="modal-container modal-settings-container">
@@ -443,8 +487,9 @@
           <i data-lucide="x"></i>
         </button>
       </header>
-      <nav class="settings-section-nav" aria-label="设置分区">
+      <nav class="settings-section-nav" aria-labelledby="settings-modal-title">
         <button type="button" id="settings-nav-general" class="active" onclick="scrollSettingsSection('settings-section-general')">通用</button>
+        <button type="button" id="settings-nav-updates" onclick="scrollSettingsSection('settings-section-updates')">技能更新</button>
         <button type="button" id="settings-nav-paths" onclick="scrollSettingsSection('settings-section-paths')">路径</button>
         <button type="button" id="settings-nav-targets" onclick="scrollSettingsSection('settings-section-targets')">全局目标</button>
         <button type="button" id="settings-nav-ai" onclick="scrollSettingsSection('settings-section-ai')">AI</button>
@@ -461,7 +506,7 @@
                 <span class="settings-field-desc" id="settings-desc-lang">切换整个界面的显示语言</span>
               </div>
               <input type="hidden" id="settings-language" value="zh">
-              <div class="settings-choice-group" data-settings-choice="language" role="group" aria-label="系统语言">
+              <div class="settings-choice-group" data-settings-choice="language" role="group" aria-labelledby="settings-label-lang">
                 <button type="button" class="settings-choice" data-value="zh">简体中文</button>
                 <button type="button" class="settings-choice" data-value="en">English</button>
               </div>
@@ -472,7 +517,7 @@
                 <span class="settings-field-desc" id="settings-desc-theme">选择明亮模式或护眼深色模式</span>
               </div>
               <input type="hidden" id="settings-theme" value="light">
-              <div class="settings-choice-group" data-settings-choice="theme" role="group" aria-label="界面主题">
+              <div class="settings-choice-group" data-settings-choice="theme" role="group" aria-labelledby="settings-label-theme">
                 <button type="button" class="settings-choice" data-value="light">
                   <i data-lucide="sun"></i><span id="settings-theme-option-light">明亮模式</span>
                 </button>
@@ -480,6 +525,42 @@
                   <i data-lucide="moon"></i><span id="settings-theme-option-dark">深色模式</span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-anchor-section" id="settings-section-updates">
+          <div class="settings-section-header" id="settings-heading-updates">技能更新</div>
+          <div class="settings-section">
+            <div class="settings-field">
+              <div class="settings-field-label">
+                <span id="settings-label-auto-check">自动检查更新</span>
+                <span class="settings-field-desc" id="settings-desc-auto-check">每天在应用打开时检查一次。关闭后只在你手动检查时联网。</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="settings-auto-check" aria-labelledby="settings-label-auto-check" aria-describedby="settings-desc-auto-check">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="settings-field">
+              <div class="settings-field-label">
+                <span id="settings-label-silent">静默更新</span>
+                <span class="settings-field-desc" id="settings-desc-silent">自动或手动检查后直接更新并备份。首次差异、冲突和风险项会等待确认。</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="settings-silent" aria-labelledby="settings-label-silent" aria-describedby="settings-desc-silent">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="settings-field">
+              <div class="settings-field-label">
+                <span id="settings-label-update-sync">更新后自动同步</span>
+                <span class="settings-field-desc" id="settings-desc-update-sync">只同步到已启用此技能的项目和全局目标，保留手动改动和冲突项。</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="settings-update-sync" aria-labelledby="settings-label-update-sync" aria-describedby="settings-desc-update-sync">
+                <span class="slider"></span>
+              </label>
             </div>
           </div>
         </div>
@@ -524,7 +605,7 @@
                 <span id="settings-label-global-targets">新 Skill 首次全局启用时默认勾选哪些客户端</span>
                 <span class="settings-field-desc" id="settings-desc-global-targets">每个 Skill 打开全局目标窗口后仍可单独修改，不会影响其他 Skill。</span>
               </div>
-              <div class="global-target-grid" id="settings-global-targets" role="group" aria-label="全局 Skill 目标">
+              <div class="global-target-grid" id="settings-global-targets" role="group" aria-labelledby="settings-heading-global-targets">
                 <label class="global-target-option" data-target="codex">
                   <input type="checkbox" value="codex">
                   <span class="global-target-icon"><i data-lucide="square-terminal"></i></span>
@@ -615,7 +696,7 @@
               </div>
               <div class="settings-field-control">
                 <input type="password" id="settings-apikey" class="settings-input" placeholder="sk-...">
-                <button class="btn btn-secondary btn-icon settings-folder-btn" onclick="toggleApiKeyVisibility()" title="显示/隐藏">
+                <button class="btn btn-secondary btn-icon settings-folder-btn" id="settings-toggle-key" onclick="toggleApiKeyVisibility()" title="显示/隐藏">
                   <i data-lucide="eye" style="width:14px;height:14px;" id="apikey-eye-icon"></i>
                 </button>
               </div>
@@ -625,7 +706,7 @@
                 <span id="settings-label-ai-import">导入时使用 AI 优化</span>
                 <span class="settings-field-desc" id="settings-desc-ai-import">开启后先完成本地结构、安全与多客户端兼容体检，再调用 AI 优化入口文档；导入前会显示差异并要求确认。</span>
               </div>
-              <label class="switch" title="AI 优化">
+              <label class="switch">
                 <input type="checkbox" id="settings-ai-import-optimization" aria-labelledby="settings-label-ai-import">
                 <span class="slider"></span>
               </label>
@@ -635,7 +716,7 @@
                 <span id="settings-label-ai-display-translation">导入时生成双语说明</span>
                 <span class="settings-field-desc" id="settings-desc-ai-display-translation">开启后，手动或 Agent 导入及 AI 新建时，仅将标题和简介发送给已配置的 AI。关闭或翻译失败时，中文界面优先使用本地摘要。原文件保持不变。</span>
               </div>
-              <label class="switch" title="双语界面说明">
+              <label class="switch">
                 <input type="checkbox" id="settings-ai-display-translation" aria-labelledby="settings-label-ai-display-translation">
                 <span class="slider"></span>
               </label>
@@ -716,7 +797,7 @@
           </div>
         </header>
 
-        <section class="conversation-overview" aria-label="当前会话">
+        <section class="conversation-overview" aria-labelledby="agent-session-heading">
           <div class="conversation-heading-row"><h4 id="agent-session-heading">新会话</h4><button type="button" id="agent-session-rename" class="conversation-rename" onclick="renameCurrentAgentSession()" title="重命名会话" aria-label="重命名会话"><i data-lucide="pencil"></i></button></div>
           <div class="conversation-meta"><span id="agent-session-meta">开始一个新的 Skill 任务</span><span id="agent-session-status" class="conversation-status" hidden></span></div>
           <details class="conversation-summary" id="agent-conversation-summary" open>
@@ -729,7 +810,7 @@
           <div class="ai-chat-empty">
             <div class="ai-empty-mark"><i data-lucide="bot" aria-hidden="true"></i></div>
             <h4 id="agent-empty-title">给 SkillOps Agent 一个目标</h4>
-            <p id="agent-empty-description">Agent 会自主检索、检查和生成草案；任何写入或项目同步都必须先获得你的批准。</p>
+            <p id="agent-empty-description">安装、修改 Skill 和同步项目需要批准。开启关键约定后，Agent 可在任务完成时维护你明确的长期规约。</p>
             <div class="ai-prompt-suggestions">
               <button type="button" onclick="useAISuggestion('根据当前项目技术栈，帮我生成一份代码审查 Skill')">
                 <i data-lucide="scan-search" aria-hidden="true"></i>
@@ -779,7 +860,7 @@
           </button>
         </div>
       </div>
-      <aside class="agent-activity-panel" id="agent-activity-panel" aria-label="Agent 执行状态">
+      <aside class="agent-activity-panel" id="agent-activity-panel" aria-labelledby="agent-activity-title">
         <div class="agent-panel-header">
           <div>
             <span class="agent-eyebrow" id="agent-run-eyebrow">本次任务</span>
@@ -935,7 +1016,9 @@
   <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-relevant="additions"></div>
   <script src="agent-workspace.js"></script>
   <script src="session-controller.js"></script>
-  <script src="app.js?v=3.7.0-apple"></script>
+  <script src="app.js?v=3.7.0-updates"></script>
+  <script src="skill-updates.js"></script>
+  <script src="skill-origin.js"></script>
   <script src="workspace-tools.js"></script>
   <script src="category-picker.js"></script>
   <script src="project-rules-editor.js"></script>

@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import unittest
 
 
@@ -42,6 +43,12 @@ class FrontendUiQualityTests(unittest.TestCase):
         self.assertIn('aria-labelledby="settings-label-ai-import"', HTML)
         self.assertIn('aria-labelledby="settings-label-ai-display-translation"', HTML)
         self.assertIn(".switch:focus-within", CSS)
+
+    def test_accessibility_labels_reference_existing_translated_headings(self):
+        ids = re.findall(r'\bid="([^"]+)"', HTML)
+        for group in re.findall(r'aria-labelledby="([^"]+)"', HTML):
+            for target in group.split():
+                self.assertEqual(ids.count(target), 1, target)
 
     def test_narrow_layout_keeps_settings_and_prevents_horizontal_clipping(self):
         compact_css = CSS.replace(" ", "").replace("\n", "")

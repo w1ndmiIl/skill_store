@@ -1,0 +1,62 @@
+/* Keep source labels aligned with filenames instead of consuming a title column. */
+.workspace-category-row .workspace-filters{gap:8px}
+.workspace-category-row .category-filter-bar{
+  flex-wrap:wrap;max-height:69px;overflow:auto;scrollbar-width:thin;align-content:flex-start;
+}
+.workspace-category-row .category-filter-bar::-webkit-scrollbar{display:block;width:5px;height:0}
+.workspace-category-row .category-filter-bar::-webkit-scrollbar-thumb{background:var(--border);border-radius:8px}
+#skill-origin-filter{
+  width:auto;min-width:96px;height:30px;min-height:30px;padding:0 9px;
+  color:var(--text-secondary);background:var(--bg-surface);
+  font-size:11.5px;font-weight:600;box-shadow:none;
+}
+#skill-origin-filter:has(option:checked:not([value=""])){
+  color:var(--accent);background:var(--accent-soft);
+}
+body.project-mode #skill-origin-filter{display:none}
+.skill-file,.collection-member-file{display:flex;align-items:center;gap:6px;min-width:0}
+.skill-file-name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.skill-file-name svg{vertical-align:-1px;margin-right:3px}
+.skill-origin,.skill-detail-meta .skill-origin{
+  display:inline-flex;align-items:center;position:relative;flex:none;
+  padding:0 6px;height:20px;border-radius:6px;
+  color:var(--text-secondary);background:var(--action-tint);
+  font:580 10.5px/1.2 var(--font-sans);white-space:nowrap;
+}
+.skill-origin.personal{background:var(--green-soft);color:var(--green)}
+.skill-origin.online{background:var(--blue-soft);color:var(--blue)}
+.skill-origin.unknown{background:var(--amber-soft);color:var(--amber)}
+.skill-origin.mixed{background:var(--violet-soft);color:var(--violet)}
+label.skill-origin,.skill-detail-meta label.skill-origin{padding:0}
+.skill-origin-select{
+  field-sizing:content;min-width:0;min-height:0;height:100%;margin:0;padding:0 6px;
+  font:inherit;color:inherit;background:transparent;border:0;border-radius:inherit;
+  outline:none;cursor:pointer;
+}
+/* The filename wrapper clips overflow. Keep the entire ring inside the badge. */
+.skill-origin-select:where(:enabled):hover{box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 34%,transparent)}
+.skill-origin-select:is(:focus-visible,:open){box-shadow:inset 0 0 0 1.5px currentColor}
+.skill-origin-select:disabled{opacity:.65;cursor:progress}
+@supports (appearance:base-select){
+  select.skill-origin-select:not([hidden]){gap:5px;line-height:1.2}
+  .skill-origin-select::picker-icon{width:5px;height:5px;margin-right:1px}
+  .skill-origin-select option::before{
+    content:"";width:7px;height:7px;flex:none;
+    border-radius:50%;background:var(--text-tertiary);
+  }
+  .skill-origin-select option[value="personal"]::before{background:var(--green)}
+  .skill-origin-select option[value="online"]::before{background:var(--blue)}
+  .skill-origin-select option[value="unknown"]::before{background:var(--amber)}
+  .skill-origin-select option[value="auto"]{
+    position:relative;margin-top:9px;color:var(--text-secondary);font-size:12px;
+  }
+  .skill-origin-select option[value="auto"]::before{
+    position:absolute;top:-5px;left:6px;right:6px;width:auto;height:1px;
+    background:var(--border-light);border-radius:0;
+  }
+}
+@media(max-width:1060px){
+  .workspace-category-row{gap:7px}
+  .workspace-category-row .category-pill{padding-inline:9px}
+  #skill-origin-filter{min-width:90px}
+}

@@ -9,9 +9,10 @@ from skillhub.infrastructure.filesystem import (
 )
 from skillhub.infrastructure.global_adapters import GlobalAdaptersMixin
 from skillhub.infrastructure.global_target_paths import GlobalTargetPathsMixin
+from skillhub.infrastructure.global_update_sync import GlobalUpdateSyncMixin
 
 
-class GlobalTargetService(GlobalTargetPathsMixin, GlobalAdaptersMixin):
+class GlobalTargetService(GlobalTargetPathsMixin, GlobalAdaptersMixin, GlobalUpdateSyncMixin):
     """Reconcile per-Skill target selections with rollback on partial failure."""
 
 

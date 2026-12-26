@@ -32,10 +32,12 @@ from skillhub.infrastructure.filesystem import (
     atomic_copy_file,
     atomic_write_json,
     atomic_write_text,
+    get_tree_sha256,
     is_path_reparse_point,
     safe_child_path,
     safe_real_child_path,
 )
+from skillhub.infrastructure.global_update_sync import adapter_hash
 
 
 class GlobalAdaptersMixin:
@@ -72,17 +74,20 @@ class GlobalAdaptersMixin:
         atomic_write_json(os.path.join(adapter, CODEX_ADAPTER_MANIFEST), {
             "version": 1,
             "source": descriptor["filename"],
-            "source_hash": self._codex_global_source_hash(descriptor),
+            "source_hash": self._codex_global_source_hash(descriptor, for_write=True),
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         })
 
-    def _write_codex_standard_adapter(self, descriptor: dict, target_id="codex"):
-        """Create an isolated client view while preserving source instructions."""
+    def _write_codex_standard_adapter(self, descriptor: dict, target_id="codex", *, staging=None):
+        """Create an isolated client view or prepare it for a guarded refresh."""
         adapter = descriptor.get("target_adapter_paths", {}).get(
             target_id,
             descriptor.get("codex_link_source", "") if target_id == "codex" else "",
         )
         adapter_root = self._target_standard_adapter_root(target_id)
+        if staging:
+            adapter_root = staging
+            adapter = os.path.join(staging, "adapter")
         expected_adapter = safe_real_child_path(
             adapter_root, os.path.basename(adapter)
         )
@@ -159,13 +164,15 @@ class GlobalAdaptersMixin:
                 forced_name=forced_name,
             )
             atomic_write_text(os.path.join(temporary, "SKILL.md"), normalized)
+            source_hash = self._codex_global_source_hash(descriptor, for_write=True)
             atomic_write_json(
                 os.path.join(temporary, CODEX_ADAPTER_MANIFEST),
                 {
                     "version": 1,
                     "target": target_id,
                     "source": descriptor["filename"],
-                    "source_hash": self._codex_global_source_hash(descriptor),
+                    "source_hash": source_hash,
+                    "adapter_hash": adapter_hash(temporary),
                     "removed_unsupported_frontmatter_keys": removed_keys,
                     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 },
@@ -183,6 +190,7 @@ class GlobalAdaptersMixin:
                 raise
             if os.path.exists(backup):
                 shutil.rmtree(backup)
+            return source_hash
         finally:
             if os.path.exists(temporary):
                 shutil.rmtree(temporary)
@@ -223,10 +231,10 @@ class GlobalAdaptersMixin:
             return
         os.symlink(source, target, target_is_directory=True)
 
-    def _write_claude_desktop_export(self, descriptor: dict):
+    def _write_claude_desktop_export(self, descriptor: dict, *, staging=None):
         """Create a Claude-uploadable ZIP; account installation remains manual."""
-        self._write_codex_standard_adapter(descriptor, "claude_desktop")
-        export_root = self._claude_desktop_export_root()
+        source_hash = self._write_codex_standard_adapter(descriptor, "claude_desktop", staging=staging)
+        export_root = staging or self._claude_desktop_export_root()
         os.makedirs(export_root, exist_ok=True)
         package_path = safe_child_path(
             export_root,
@@ -242,7 +250,8 @@ class GlobalAdaptersMixin:
         package_root = self._global_target_entry_name(
             descriptor, "claude_desktop"
         )
-        source_root = descriptor["target_adapter_paths"]["claude_desktop"]
+        source_root = (os.path.join(staging, "adapter") if staging else
+                       descriptor["target_adapter_paths"]["claude_desktop"])
         if (
             not AGENT_SKILL_NAME_RE.fullmatch(package_root)
             or len(package_root) > 64
@@ -292,7 +301,9 @@ class GlobalAdaptersMixin:
         atomic_write_json(manifest_path, {
             "version": 1,
             "source": descriptor["filename"],
-            "source_hash": self._codex_global_source_hash(descriptor),
+            "source_hash": source_hash,
+            "package_hash": get_tree_sha256(package_path),
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "manual_install": True,
         })
+        return source_hash

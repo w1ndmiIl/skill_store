@@ -51,6 +51,7 @@ class DisplayTranslationTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         payload = post.call_args.kwargs["json"]
         self.assertEqual(payload["thinking"], {"type": "disabled"})
+        self.assertIn("动作、处理对象和结果", payload["messages"][0]["content"])
         self.assertNotIn("reasoning_effort", payload)
         self.assertEqual(self.api.ai_reasoning_effort, "high")
         self.api._persist_display_localizations({"paper-collage": result["localization"]})
@@ -58,6 +59,7 @@ class DisplayTranslationTests(unittest.TestCase):
         metadata["filename"] = "paper-collage"
         self.api._apply_display_localization(metadata, self.api._load_display_localizations())
         self.assertIn("纸感拼贴", metadata["display_description"])
+        self.assertEqual(metadata["display_description_source"], "ai")
         self.assertEqual(self.skill.read_bytes(), self.original)
 
     def test_truncation_retries_once_with_more_room(self):

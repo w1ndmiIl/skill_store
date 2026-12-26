@@ -1,4 +1,5 @@
 """Direct AI provider and web-search desktop endpoints."""
+from skillhub.domain.display_summary import CHINESE_DESCRIPTION_STYLE
 from skillhub.infrastructure.ai_protocol import deepseek_options, ai_response_content
 
 
@@ -100,7 +101,7 @@ class AiProviderApiMixin:
 title: <技能标题>
 emoji: <emoji>
 tags: <3-5个标签>
-description: <一句话描述>
+description: <{CHINESE_DESCRIPTION_STYLE if lang == 'zh' else "Describe the task, result and when to use it in one sentence."}>
 
 ## 🎯 核心规范
 <至少3条具体规范>

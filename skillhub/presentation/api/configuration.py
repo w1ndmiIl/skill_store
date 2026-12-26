@@ -43,6 +43,9 @@ class ConfigurationApiMixin:
                 "deepseek_api_key", "deepseek_model", "api_base",
                 "ai_import_optimization", "ai_display_translation", "global_skill_targets")
         return {**{key: getattr(self, key) for key in keys},
+                "auto_check_updates": getattr(self, "auto_check_updates", True),
+                "silent_updates": getattr(self, "silent_updates", False),
+                "sync_after_updates": getattr(self, "sync_after_updates", False),
                 "ai_reasoning_effort": getattr(self, "ai_reasoning_effort", "high")}
 
     def _save_config(self):
@@ -79,6 +82,9 @@ class ConfigurationApiMixin:
             "projects": self.projects,
             "language": self.language,
             "theme": self.theme,
+            "auto_check_updates": getattr(self, "auto_check_updates", True),
+            "silent_updates": getattr(self, "silent_updates", False),
+            "sync_after_updates": getattr(self, "sync_after_updates", False),
             "default_scan_dir": self.default_scan_dir,
             "deepseek_api_key": "***" if self.deepseek_api_key else "",
             "deepseek_model": self.deepseek_model,
@@ -142,7 +148,8 @@ class ConfigurationApiMixin:
                 if settings[key] not in allowed:
                     return {"error": "Invalid " + key}
                 changes[key] = settings[key]
-        for key in ("ai_import_optimization", "ai_display_translation"):
+        for key in ("ai_import_optimization", "ai_display_translation", "auto_check_updates",
+                    "silent_updates", "sync_after_updates"):
             if key in settings:
                 if not isinstance(settings[key], bool):
                     return {"error": "Invalid " + key}

@@ -18,6 +18,33 @@ test('import review shows local Chinese descriptions even with no translated tit
   assert.doesNotMatch(c.formatImportPreview(item), /生成可编辑的幻灯片/);
 });
 
+test('description hints show which text was saved and safely expose the source', () => {
+  const c = vm.createContext({currentLanguage: 'zh'});
+  vm.runInContext(section('function escapeHtml(', 'function sanitizeHtml(') +
+    section('function descriptionTooltip(', 'function renderSkillsGrid('), c);
+  const skill = {description: 'Review <data> "tags".', display_description: '检查标签。'};
+  for (const [source, label] of [['local','本地摘要'], ['ai','AI 生成'], ['edited','Codex 整理'], [undefined,'已保存的简介']]) {
+    skill.display_description_source = source;
+    const tip = c.descriptionTooltip(skill, skill.display_description);
+    assert.ok(tip.startsWith(label));
+    assert.match(tip, /原文 · Review &lt;data&gt; &quot;tags&quot;/);
+  }
+  c.currentLanguage = 'en';
+  assert.equal(c.descriptionTooltip(skill, 'Check tags.'), 'Check tags.');
+});
+
+test('theme-only changes keep missing global clients while an explicit empty selection is detectable', () => {
+  const c = vm.createContext({});
+  vm.runInContext(section('function changedGlobalTargets(', 'function syncSettingsChoiceControls('), c);
+  const input = {value:'cursor', checked:false};
+  const container = {querySelectorAll(q) { assert.ok(q.includes(':enabled')); return [input]; }};
+  assert.equal(c.changedGlobalTargets(container, ['codex']), null);
+  assert.deepEqual(Array.from(c.changedGlobalTargets(container, ['cursor'])), []);
+  input.checked = true;
+  assert.equal(c.changedGlobalTargets(container, ['cursor', 'codex']), null);
+  assert.deepEqual(Array.from(c.changedGlobalTargets(container, ['codex'])), ['cursor']);
+});
+
 test('new imports show local text immediately, then refresh only after translation', async () => {
   let complete;
   let reads = 0;

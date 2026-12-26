@@ -64,18 +64,30 @@ function workspaceFilterSkills(items){
     const pref=listPreferences.get(key)||{};sort.value=pref.sort||'name';searchInput.value=pref.query||'';activeCategoryFilter=pref.category||null;listPreferenceKey=key;
   }
   const project=currentProjectPath?projects.find(item=>item.path===currentProjectPath):null;
-  const hasProjectCopy=skill=>Boolean(project&&(skill.project_only||
-    (skill.is_collection?skill.collection_members||[]:[skill]).some(member=>
-      ['synced','out_of_sync'].includes(project.skills_status?.[member.filename]))));
-  return [...items].sort((a,b)=>{
-    const projectOrder=Number(hasProjectCopy(b))-Number(hasProjectCopy(a));
+  // Search, category changes and pagination all consume the same ordered rows.
+  const mode=sort.value, statuses=project?.skills_status, cached=workspaceFilterSkills.sorted;
+  if(cached && cached.items===items && cached.project===project && cached.statuses===statuses &&
+     cached.mode===mode && cached.language===currentLanguage)return cached.rows;
+  const applied=member=>['synced','out_of_sync'].includes(statuses?.[member.filename]);
+  const mounted=new Set();
+  if(project)for(const skill of items){
+    if(skill.project_only || (skill.is_collection?(skill.collection_members||[]).some(applied):applied(skill))){
+      mounted.add(skill);
+    }
+  }
+  const compare=new Intl.Collator(currentLanguage).compare;
+  const rows=[...items].sort((a,b)=>{
+    const projectOrder=Number(mounted.has(b))-Number(mounted.has(a));
     if(projectOrder)return projectOrder;
-    return sort.value==='modified'?(b.modified_at||0)-(a.modified_at||0):
-      (a.display_title||a.title||a.filename).localeCompare(b.display_title||b.title||b.filename,currentLanguage);
+    return mode==='modified'?(b.modified_at||0)-(a.modified_at||0):
+      compare(a.display_title||a.title||a.filename,b.display_title||b.title||b.filename);
   });
+  workspaceFilterSkills.sorted={items,project,statuses,mode,language:currentLanguage,rows};
+  return rows;
 }
 function paginateSkillRows(items){
-  const signature=JSON.stringify([currentProjectPath,searchInput.value,activeCategoryFilter,document.getElementById('skill-sort').value,items.length]);
+  const origin=typeof skillOrigins==='undefined'?'':skillOrigins.selected();
+  const signature=JSON.stringify([currentProjectPath,searchInput.value,activeCategoryFilter,origin,document.getElementById('skill-sort').value,items.length]);
   if(signature!==listPageSignature){listPage=0;listPageSignature=signature;}
   const size=100,pages=Math.max(1,Math.ceil(items.length/size));listPage=Math.min(listPage,pages-1);
   document.getElementById('skill-page-prev').disabled=listPage===0;
@@ -165,6 +177,12 @@ function drawQueue(){
     const check=document.createElement('input');check.type='checkbox';check.checked=item.selected;check.disabled=toolBusy||['checking','done','skipped'].includes(item.status);check.onchange=()=>item.selected=check.checked;
     check.setAttribute('aria-label',uiText('选择 ','Select ')+item.filename);
     const title=document.createElement('span');title.textContent=item.filename;
+    if(item.preview?.display_description && item.preview.display_language===currentLanguage){
+      const summary=document.createElement('small');
+      summary.className='inspection-description';
+      summary.textContent=item.preview.display_description;
+      title.append(summary);
+    }
     const status=document.createElement('small');status.textContent=item.error||({pending:uiText('待检查','Pending'),checking:uiText('检查中','Inspecting'),ready:uiText('待审阅','Review'),done:uiText('已完成','Completed'),skipped:uiText('已跳过','Skipped'),failed:uiText('失败，可重试','Failed; retry')}[item.status]||item.status);
     if(item.preview?.display_translation_error)status.textContent+=' · '+uiText('简介翻译失败，可重试','Display translation failed; retry available');
     row.append(check,title,status);
@@ -273,6 +291,7 @@ async function clearAiCredential(){
   hasAiKey=false;apiKeyHint='';document.getElementById('settings-apikey').value='';updateAIConfigurationIndicators();showToast(uiText('凭据已清除','Credential cleared'),'success');
 }
 function refreshWorkspaceSelectLabels(){
+  skillOrigins.translate();
   const sort=document.getElementById('skill-sort');
   if(!sort)return;
   document.getElementById('skill-sort-label').textContent=uiText('排序','Sort');
@@ -294,6 +313,7 @@ function initWorkspaceTools(){
   const categoryRow=document.createElement('div');categoryRow.className='workspace-category-row';
   categoryFilterBar.before(categoryRow);categoryRow.append(categoryFilterBar,toolbar);
   const libraryActions=toolbar;
+  skillOrigins.mount(libraryActions);
   const sortControl=document.createElement('label');sortControl.className='workspace-field workspace-sort';sortControl.htmlFor='skill-sort';
   sortControl.innerHTML='<span id="skill-sort-label"></span><select id="skill-sort" class="workspace-select"><option value="name"></option><option value="modified"></option></select>';
   document.querySelector('.toolbar-controls').append(sortControl);

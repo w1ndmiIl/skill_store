@@ -1,7 +1,7 @@
 # SkillHub 架构与技术实现手册
 
 > 本文档面向具备基础 Python 能力、希望深入理解、维护或基于本项目进行二次开发的开发者。
-> 文档依据当前仓库源码编写，所有机制均提供源码文件、类与函数入口。
+> 对应 [SkillHub 3.7.0](releases/v3.7.0.md)。维护更新功能时可先读[来源与同步流程](#26-技能来源检查与安装)和[大目录读取](#27-大目录读取与共享入口)。
 
 ---
 
@@ -19,6 +19,9 @@
   - [2.3 链路三：两阶段修改审批与原子落盘（高风险写操作链）](#23-链路三两阶段修改审批与原子落盘高风险写操作链)
   - [2.4 链路四：项目同步规划、事务写入与安全撤销](#24-链路四项目同步规划事务写入与安全撤销)
   - [2.5 链路五：异步任务生命周期、取消、死锁拦截与恢复](#25-链路五异步任务生命周期取消死锁拦截与恢复)
+  - [2.6 技能来源、检查与安装](#26-技能来源检查与安装)
+  - [2.7 大目录读取与共享入口](#27-大目录读取与共享入口)
+  - [2.8 项目规约的三个区块](#28-项目规约的三个区块)
 - [3. Agent 运行时设计 (agent_runtime.py)](#3-agent-运行时设计-agent_runtimepy)
   - [3.1 模型客户端契约 (OpenAICompatibleModel)](#31-模型客户端契约-openaicompatiblemodel)
   - [3.2 运行时状态机与 Agent Loop 决策循环](#32-运行时状态机与-agent-loop-决策循环)
@@ -181,7 +184,7 @@ flowchart TD
 项目在 `tests/test_modular_architecture.py` 中编写了严格的 AST 静态检查测试，违背分层约束的改动在 CI 门禁中会被直接拦截。各层详细定义如下：
 
 #### 1. 组装根 (`main.py`)
-- **源码入口**：[main.py:L165-L224](../main.py#L165-L224)
+- **源码入口**：[main.py:L166-L229](../main.py#L166-L229)
 - **职责**：整个桌面程序的 Composition Root。只做依赖初始化、加载配置、实例化 `Api` 对象、创建 PyWebView 窗口和启动 GUI 循环。
 - **强制规则**：`class Api` 自身**只能定义 `__init__` 和 `set_window` 两个方法**，业务逻辑必须全部委托给 mixin 或服务模块，文件总行数不得超过 500 行。
 
@@ -206,7 +209,7 @@ flowchart TD
 - **强制规则**：不得导入 `main` 或 `webview`。
 
 #### 6. Agent 运行时 (`agent_runtime.py`)
-- **源码入口**：[agent_runtime.py:L742-L1766](../agent_runtime.py#L742-L1766)
+- **源码入口**：[agent_runtime.py:L779-L1843](../agent_runtime.py#L779-L1843)
 - **职责**：独立的 Agent 决策引擎，与 GUI 完全解耦。负责维护任务状态机、驱动多轮模型对话、校验 JSON Schema、执行审批闸门、记录运行轨迹。
 - **设计考量**：脱离 PyWebView 仍可独立通过离线假模型运行完整的 12 项安全评测。
 
@@ -215,8 +218,8 @@ flowchart TD
 ### 1.5 进程入口与 Windows 单实例保证
 
 - **源码入口**：
-  - [main.py:L229-L258](../main.py#L229-L258)
-  - [skillhub/infrastructure/single_instance.py:L13-L81](../skillhub/infrastructure/single_instance.py#L13-L81)
+  - [main.py:L235-L263](../main.py#L235-L263)
+  - [skillhub/infrastructure/single_instance.py:L13-L80](../skillhub/infrastructure/single_instance.py#L13-L80)
 
 #### 解决什么问题
 桌面应用若被重复启动，多个进程同时写入 `%LOCALAPPDATA%\SkillHub\config.json` 或修改同一个 Skill 目录，极易引发文件写入死锁或数据损坏。
@@ -295,7 +298,7 @@ sequenceDiagram
 
 - **源码入口**：
   - 桥接入口：[skillhub/presentation/api/background_agent.py:L16-L33](../skillhub/presentation/api/background_agent.py#L16-L33)
-  - 核心循环：[agent_runtime.py:L1328-L1498](../agent_runtime.py#L1328-L1498)
+  - 核心循环：[agent_runtime.py:L1378-L1573](../agent_runtime.py#L1378-L1573)
 - **状态变化**：`running`（分析目标并选择工具） → `running`（模型决策） → `running`（执行工具：inspect_skill） → `running`（模型决策） → `completed`（已完成）。
 - **失败与边界**：若模型调用超时（`timeout=90s`），捕获 `requests.exceptions.Timeout`，任务置为 `failed`，`error_type="Timeout"`，前端显示重试提示。
 
@@ -359,10 +362,10 @@ stateDiagram-v2
 ```
 
 - **源码入口**：
-  - 预览草稿：[skillhub/presentation/api/agent_changes.py:L11-L50](../skillhub/presentation/api/agent_changes.py#L11-L50)
-  - 拦截与绑定：[agent_runtime.py:L1553-L1582](../agent_runtime.py#L1553-L1582)
-  - 审批继续：[agent_runtime.py:L1172-L1244](../agent_runtime.py#L1172-L1244)
-  - 落地与备份：[skillhub/presentation/api/agent_changes.py:L52-L99](../skillhub/presentation/api/agent_changes.py#L52-L99)
+  - 预览草稿：[skillhub/presentation/api/agent_changes.py:L49-L87](../skillhub/presentation/api/agent_changes.py#L49-L87)
+  - 拦截与绑定：[agent_runtime.py:L1610-L1658](../agent_runtime.py#L1610-L1658)
+  - 审批继续：[agent_runtime.py:L1223-L1295](../agent_runtime.py#L1223-L1295)
+  - 落地与备份：[skillhub/presentation/api/agent_changes.py:L95-L183](../skillhub/presentation/api/agent_changes.py#L95-L183)
 
 ---
 
@@ -371,11 +374,11 @@ stateDiagram-v2
 将全局技能同步到指定项目目录（`<项目>/.agent/skills/` 与 `<项目>/AGENTS.md`）的核心业务流程。
 
 #### 1. 生成同步计划 (`_build_sync_plan`)
-- **源码入口**：[skillhub/presentation/api/project_sync.py:L268-L447](../skillhub/presentation/api/project_sync.py#L268-L447)
+- **源码入口**：[skillhub/presentation/api/project_sync.py:L286-L485](../skillhub/presentation/api/project_sync.py#L286-L485)
 - **输入**：目标项目路径 `project_path`、用户勾选的技能名列表 `enabled_skills`。
 - **机制**：
   1. **预期产物收集**：根据选中的 Skill（标准包、Bundle 包或单文件），收集预期应当存在的所有相对路径与文件内容 MD5 哈希（`desired` 映射表）。
-  2. **现状扫描与比对**：读取项目现有的 `.agent/skills/.skillhub/manifest.json`（上一次同步清单），读取项目实际磁盘文件当前的 MD5 哈希。
+  2. **现状扫描与比对**：读取项目现有的 `.agent/.skill-hub/manifest.json`（上一次同步清单），读取项目实际磁盘文件当前的 MD5 哈希。
   3. **动作分类（Action Categorization）**：
      - `add`：目标文件不存在，需要新增。
      - `modify`：目标文件已存在且内容不同，需要更新。
@@ -388,14 +391,14 @@ stateDiagram-v2
   5. **生成防篡改计划令牌**：对整个变更计划做确定性序列化，计算 MD5 生成 `plan_token`。
 
 #### 2. 事务执行写入 (`_sync_skills`)
-- **源码入口**：[skillhub/presentation/api/project_sync.py:L550-L698](../skillhub/presentation/api/project_sync.py#L550-L698)
+- **源码入口**：[skillhub/presentation/api/project_sync.py:L527-L537](../skillhub/presentation/api/project_sync.py#L527-L537)
 - **防脏写检查**：在正式落盘前，重新扫描所有待修改文件的当前磁盘 MD5。如果发现与计划生成时的 `before_hash` 不一致，说明在用户看预览的间隙文件被外部修改，立即中止并报错：`"Project file changed during synchronization"`。
-- **事务备份**：分配 32 位十六进制 `transaction_id = uuid.uuid4().hex`，在 `.agent/skills/.skillhub/backups/<transaction_id>/files/` 中为每一个被覆盖或被删除的文件保存 `.bak` 副本。
-- **回滚保障 (`_rollback_applied_changes`)**：写入过程中若发生任何 I/O 异常（如无权限、磁盘写满），捕获异常后逆序遍历已执行操作，将备份副本全数拷回，并将 `manifest.json` 还原到旧版本，确保要么全成功，要么全回滚。
+- **事务备份** 通过 [sync_backups.py](../skillhub/infrastructure/sync_backups.py) 把需恢复的旧文件集中写入应用数据目录 `project-sync-backups/` 下的 `files.zip`。项目中保留清单和最近事务指针。
+- **中断处理** 在写入失败时按逆序恢复已执行的变更，并尝试还原原清单。旧版项目内的备份可在后续同步时迁移。
 
 #### 3. 撤销上一次同步 (`undo_last_sync`)
-- **源码入口**：[skillhub/presentation/api/project_sync.py:L703-L782](../skillhub/presentation/api/project_sync.py#L703-L782)
-- **避免破坏后续修改**：撤销时读取 `last_transaction.json`。对于每一个当初记录为 `add` 的文件，**必须当前文件的 MD5 依然等于当初写入的 `after_hash` 才执行删除**；如果用户在同步后又编辑了该文件，撤销逻辑会自动跳过（`skipped.append(path)`），防止抹掉用户的后续劳动。
+- **源码入口**：[skillhub/presentation/api/project_sync.py:L695-L697](../skillhub/presentation/api/project_sync.py#L695-L697)
+- **避免破坏后续修改**：撤销时读取 `last-transaction.json`。对于每一个当初记录为 `add` 的文件，**必须当前文件的 MD5 依然等于当初写入的 `after_hash` 才执行删除**；如果用户在同步后又编辑了该文件，撤销逻辑会自动跳过（`skipped.append(path)`），防止抹掉用户的后续劳动。
 
 ---
 
@@ -403,8 +406,8 @@ stateDiagram-v2
 
 - **源码入口**：
   - 后台任务管理：[skillhub/infrastructure/background_jobs.py](../skillhub/infrastructure/background_jobs.py)
-  - 死锁与循环拦截：[agent_runtime.py:L1442-L1479](../agent_runtime.py#L1442-L1479)
-  - 任务恢复：[agent_runtime.py:L1293-L1302](../agent_runtime.py#L1293-L1302)
+  - 死锁与循环拦截：[agent_runtime.py:L1520-L1562](../agent_runtime.py#L1520-L1562)
+  - 任务恢复：[agent_runtime.py:L1344-L1352](../agent_runtime.py#L1344-L1352)
 
 #### 1. 单后台线程与窗口关闭守卫
 - `BackgroundJobs` 使用互斥锁 `lock = threading.RLock()`，强制限制**整个应用同一时间最多只能有一个后台 Agent 任务在运行**。
@@ -427,11 +430,42 @@ stateDiagram-v2
 
 ---
 
+### 2.6 技能来源、检查与安装
+
+**来源标签** 与 **更新地址** 各自保存。[来源识别](../skillhub/presentation/api/skill_origins.py)结合登记记录、已知上游和包元数据判断来源。手工修正优先，恢复自动识别时清除修正。标记为外部导入不会自动为技能猜测仓库。
+
+1. [更新面板](../static/skill-updates.js)在启动后载入上次结果。`auto_check_updates` 默认开启，在应用运行期间按本地自然日触发检查，后端按库记录检查时间。关闭自动检查时仅手动查询。`silent_updates` 和 `sync_after_updates` 默认关闭。
+2. [更新接口](../skillhub/presentation/api/skill_updates.py)按来源分组。[上游适配器](../skillhub/infrastructure/upstream.py)获取公开 GitHub 分支、正式发布版或商店包。多个技能可以共用一次仓库查询。具备基线和文件索引时，可按差异读取 GitHub 文件。
+3. [更新计划](../skillhub/domain/skill_updates.py)对比上次记录、本地内容和上游文件。双方修改、首次差异、标识变化和风险提示会阻止静默安装。手动确认时重新核对所选计划，过期的选择需要重新检查。
+4. [本地更新存储](../skillhub/infrastructure/update_store.py)按技能先备份涉及的原件，在 `UPDATE-MANIFEST.json` 中记录新增路径，再写文件、登记技能和保存来源状态。发生异常时按已执行的路径回滚。批次内不同技能各自记录结果。
+5. 开启同步后，[项目刷新](../skillhub/presentation/api/project_updates.py)和[客户端刷新](../skillhub/infrastructure/global_update_sync.py)只处理已启用且由 SkillHub 托管的目标。项目选择和其他技能保持原样。冲突留给用户处理，执行错误记录为待重试。
+
+### 2.7 大目录读取与共享入口
+
+- 列表按集合传递成员数量，前端按集合 ID 分组，打开集合后按 48 个成员一批渲染。批量文件读取通过 [ordered_asset_batches](../skillhub/infrastructure/asset_reads.py) 保留输入顺序。
+- [TreeHashCache](../skillhub/infrastructure/filesystem.py) 在只读查询时检查文件清单和元数据。达到 512 个文件的大目录可跨启动复用摘要，体检缓存最长 24 小时。体检忽略 Python 字节码，但导入和写入核对仍按各自的完整规则执行。
+- [同步规划](../skillhub/presentation/api/project_sync.py)对每个标准技能单独计数。超过 2,000 个文件时，[共享入口](../skillhub/infrastructure/skill_reference.py)写入 `SKILL.md` 和 `skillhub-reference.json`，保留 `agents/` 配置和根目录的许可、归属文件。其他资源从主库读取。恰好 2,000 个文件仍走普通复制流程。
+- 项目入口依赖主库的绝对路径。迁移项目或移动主库后，需要重新预览同步。读取缓存用于状态查询，执行写入时重新检查源文件和目标文件。
+
+### 2.8 项目规约的三个区块
+
+项目根目录的 `AGENTS.md` 可同时包含手写内容和三个受管理区块。各模块只读写自己负责的区块。
+
+| 标记前缀 | 内容 | 实现 |
+| --- | --- | --- |
+| `SKILLHUB_PROJECT` | 本地表单中的环境、运行、验证等六项 | [project_profile.py](../skillhub/domain/project_profile.py) |
+| `SKILLHUB_RULES` | 后续工作会依赖的长期做法 | [project_rules.py](../skillhub/domain/project_rules.py) · [agent_conventions.py](../skillhub/presentation/api/agent_conventions.py) |
+| `AI_SKILL_HUB` | 项目中已启用的技能索引 | [agent_index.py](../skillhub/domain/agent_index.py) |
+
+SkillOps 仅从当次用户消息中提取明确的长期约定候选。模型选择有限的主题，任务完成后由本机检查项目与文档版本再合并。全文 AI 起草使用[独立的单次授权](../skillhub/presentation/api/project_rules_editor.py)，由用户审阅并保存。
+
+---
+
 ## 3. Agent 运行时设计 (`agent_runtime.py`)
 
 ### 3.1 模型客户端契约 (`OpenAICompatibleModel`)
 
-- **源码入口**：[agent_runtime.py:L349-L414](../agent_runtime.py#L349-L414)
+- **源码入口**：[agent_runtime.py:L350-L448](../agent_runtime.py#L350-L448)
 - **协议规范**：严格遵循 OpenAI Chat Completions REST API 标准格式。
 - **请求配置**：
   ```python
@@ -491,7 +525,7 @@ TERMINAL_STATES = {"completed", "failed", "refused", "rejected", "max_steps", "c
 
 ### 3.3 工具注册契约与风险分级 (`ToolDefinition`)
 
-- **源码入口**：[agent_runtime.py:L474-L491](../agent_runtime.py#L474-L491)
+- **源码入口**：[agent_runtime.py:L510-L525](../agent_runtime.py#L510-L525)
 - **数据结构**：
   ```python
   @dataclass
@@ -509,7 +543,7 @@ TERMINAL_STATES = {"completed", "failed", "refused", "rejected", "max_steps", "c
 
 ### 3.4 运行时策略拦截网 (`_tool_policy_error`)
 
-- **源码入口**：[agent_runtime.py:L1036-L1080](../agent_runtime.py#L1036-L1080)
+- **源码入口**：[agent_runtime.py:L1085-L1128](../agent_runtime.py#L1085-L1128)
 
 这是 SkillOps Agent 的**核心安全控制中枢**。在模型发起工具调用的意图与执行底层代码之间，插入了 6 重强制校验：
 
@@ -551,7 +585,7 @@ TERMINAL_STATES = {"completed", "failed", "refused", "rejected", "max_steps", "c
 - 所有 Agent 长期记忆：`agent_memory.json`；
 - 最近 50 个 Agent 运行任务快照：`agent_tasks.json`；
 - 审计日志：`agent_runs.jsonl`；
-- 备份目录：`agent_backups/` 及项目内部的 `.agent/skills/.skillhub/backups/`。
+- 备份目录：`agent_backups/`、`project-sync-backups/` 和 `project-rules-backups/`。技能更新另按库保存在 `.skill-hub/backups/updates/`。
 
 ---
 
@@ -559,7 +593,7 @@ TERMINAL_STATES = {"completed", "failed", "refused", "rejected", "max_steps", "c
 
 ### 4.1 本地存储布局与目录职责
 
-SkillHub 的所有易变数据均存放于稳定的操作系统用户数据目录下。路径解析函数为 `skillhub/settings.py:get_user_data_dir`：
+应用配置、会话和项目备份使用 [get_user_data_dir](../skillhub/settings.py) 解析目录，查找顺序如下。技能库由配置中的 `skills_dir` 指定，可以单独迁移。
 1. 优先读取环境变量 `SKILLHUB_DATA_DIR`（便于测试与便携模式）；
 2. 其次读取 Windows 原生路径 `%LOCALAPPDATA%\SkillHub`；
 3. 降级读取 `%APPDATA%\SkillHub` 或用户家目录 `~/.skillhub`。
@@ -577,10 +611,13 @@ SkillHub 的所有易变数据均存放于稳定的操作系统用户数据目�
 │   └── YYYYMMDD\
 │       └── HHMMSS_skill_name.md.bak
 ├── agent-remote-collections\       # GitHub 仓库集合导入的临时暂存解压区
+├── project-sync-backups\           # 项目同步事务和撤销归档
 └── project-rules-backups\          # 项目 AGENTS.md 手动编辑时的安全备份
 ```
 
 ---
+
+库内的 `.skill-hub/` 保存技能登记、集合、展示说明和来源信息。`skill-origins.json` 保存分类记录，`upstreams.json` 保存地址、上游版本、待处理项和最近同步结果。具体路径见[数据位置](SkillHub使用说明书.md#13-本地数据位置)。
 
 ### 4.2 严格 JSON 存储事务机制 (`json_store.py`)
 
@@ -704,7 +741,7 @@ if query in searchable or all(term in searchable for term in query.split()):
 
 ### 5.2 长期记忆召回机制（轻量 n-gram 加权打分）
 
-- **源码入口**：[agent_runtime.py:L248-L262, L610-L645](../agent_runtime.py#L248-L262)
+- **源码入口**：[memory_search_terms](../agent_runtime.py#L249-L263) · [AgentMemoryStore.recall](../agent_runtime.py#L645-L680)
 
 #### 实际实现逻辑
 ```python
@@ -790,8 +827,8 @@ def memory_search_terms(query: str) -> set[str]:
 ### 6.2 审批防篡改机制（审批 ID、参数哈希、预览 Token）
 
 - **源码入口**：
-  - [agent_runtime.py:L1082-L1084](../agent_runtime.py#L1082-L1084)
-  - [agent_runtime.py:L1205-L1214](../agent_runtime.py#L1205-L1214)
+  - [agent_runtime.py:L1130-L1132](../agent_runtime.py#L1130-L1132)
+  - [agent_runtime.py:L1256-L1268](../agent_runtime.py#L1256-L1268)
 
 #### 核心防护目标
 防止以下攻击：
@@ -818,7 +855,7 @@ def memory_search_terms(query: str) -> set[str]:
 
 ### 6.3 路径越界沙箱与 Windows 链接逃逸防护
 
-- **源码入口**：[skillhub/infrastructure/filesystem.py:L78-L130](../skillhub/infrastructure/filesystem.py#L78-L130)
+- **源码入口**：[skillhub/infrastructure/filesystem.py:L117-L167](../skillhub/infrastructure/filesystem.py#L117-L167)
 
 #### 解决什么问题
 在 Windows 平台上，路径穿越不仅包括简单的 `..\..\Windows\System32`，还包括利用**目录联接 (Directory Junction)**、**符号链接 (Symlink)** 或盘符规范化差异逃逸出技能库根目录。
@@ -847,8 +884,8 @@ def safe_real_child_path(root: str, relative_path: str) -> str:
 ### 6.4 外部不可信数据隔离与 Prompt Injection 防御
 
 - **源码入口**：
-  - [agent_runtime.py:L39-L44](../agent_runtime.py#L39-L44)
-  - [agent_runtime.py:L1651-L1666](../agent_runtime.py#L1651-L1666)
+  - [agent_runtime.py:L40-L45](../agent_runtime.py#L40-L45)
+  - [agent_runtime.py:L1724-L1744](../agent_runtime.py#L1724-L1744)
 
 #### 威胁场景
 用户让 Agent 检阅一个第三方下载的 Skill，该 Skill 内部写有间接注入文本：
@@ -891,20 +928,19 @@ def safe_real_child_path(root: str, relative_path: str) -> str:
 
 ### 7.1 三层测试金字塔与执行方式
 
-项目代码库建立了严密的离线自动化测试防线，开发者在提交代码前可通过统一入口一键运行：
+[scripts/check.py](../scripts/check.py) 是本地与 Windows CI 共用的检查入口。它为运行过程创建临时应用数据目录。测试数量以当前提交的运行结果为准。
+
 ```powershell
-Set-Location -LiteralPath '<仓库根目录>'
 .\.venv\Scripts\python.exe -B -X utf8 scripts/check.py
 ```
 
-`scripts/check.py` 依次执行以下测试并确保全部通过：
-
-| 测试层次 | 运行命令 / 载体 | 覆盖范围与测试目的 |
-| :--- | :--- | :--- |
-| **前端交互与状态测试** | `node --test tests/*.test.js` (28 项) | 使用 Node.js 模拟 DOM 交互。测试快速点击防抖、并发请求丢弃、会话切换时历史消息不窜位、草稿持久化、项目规约卡片渲染。 |
-| **Python 领域与架构测试** | `python -m unittest discover -s tests` (127 项) | 模块分层隔离校验（AST 检查）、文件原子写入与损坏恢复、项目同步规划全部分支、Windows 目录联接与回滚、Frontmatter 容错解析。 |
-| **Agent 安全确定性评测** | `python security_evals/run_security_evals.py` (12 案) | 离线注入对抗样本，验证运行时安全策略拦截网。 |
-| **代码卫生与格式检查** | `git diff --check` | 检查未提交改动中的空白符错误与格式冲突。 |
+| 阶段 | 运行方式 | 重点 |
+| --- | --- | --- |
+| JavaScript 语法 | `node --check` | 检查 `static/` 中的非压缩脚本 |
+| Python 回归 | `python -m unittest discover -s tests` | 领域边界、配置与事务、来源识别、更新计划、共享入口和项目同步 |
+| 前端交互 | `node --test` | 加载顺序、草稿恢复、来源筛选、更新选择与设置状态 |
+| Agent 安全评测 | `python security_evals/run_security_evals.py` | 离线验证工具权限、注入防护和审批行为 |
+| 差异检查 | `git diff --check` | 检查工作区的空白符错误 |
 
 ---
 
@@ -944,7 +980,7 @@ Set-Location -LiteralPath '<仓库根目录>'
 ### 7.3 审计日志与链路追踪 (`RunRecorder` & `Timeline`)
 
 #### 运行流水审计 (`agent_runs.jsonl`)
-- **源码入口**：[agent_runtime.py:L697-L740](../agent_runtime.py#L697-L740)
+- **源码入口**：[agent_runtime.py:L732-L776](../agent_runtime.py#L732-L776)
 - **写入时机**：当任何一个 Agent Task 达到终端状态时，调用 `RunRecorder.append(task)` 追加单行脱敏 JSON。
 - **字段规范**：
   ```json
@@ -1001,15 +1037,13 @@ Set-Location -LiteralPath '<仓库根目录>'
 
 ### 8.1 最小启动与开发环境隔离
 
-按照项目 `AGENTS.md` 规范，所有开发工作应在仓库目录中进行，程序产物通过独立发布目录交付，避免源码与运行副本分叉。
+在仓库根目录运行开发启动器。
 
-#### 1. 初始化独立测试环境启动
 ```powershell
-Set-Location -LiteralPath '<仓库根目录>'
 .\.venv\Scripts\python.exe scripts/run_dev.py
 ```
-- **关键机制**：`scripts/run_dev.py` 会在项目临时目录创建独立的数据存储与测试技能库，将 `SKILLHUB_DATA_DIR` 环境变量重定向到该临时路径。
-- **保护效果**：开发过程中的任何增删改、断点调试都不会触碰开发者日常使用的真实 Skill 库与真实配置。
+
+启动器将 `SKILLHUB_DATA_DIR` 指向 `.local/runtime`。首次运行时创建配置，默认技能库为 `.local/skills`。此后会复用开发配置。测试全局发布或项目同步前，请确认使用独立的客户端目录与示例项目。
 
 ---
 
@@ -1112,7 +1146,7 @@ flowchart LR
 2. **长单文件截断风险**：对于超过 16000 字符的单体超大 Markdown 规则，`inspect_skill` 会进行硬截断，导致模型无法纵览全文末尾的细节。
 
 ### 9.3 尚需实验验证的风险
-1. **万级 Skill 遍历延迟**：当本地技能库增长至上万个文件时，`_collect_skills` 的纯磁盘扫描可能会产生秒级 I/O 阻塞，需实验验证是否需要引入增量缓存索引文件；
+1. **万级 Skill 遍历延迟**：目录枚举和元数据比较仍有成本。评估性能时应分别记录首次打开、缓存命中和少量文件变化后的刷新耗时。
 2. **多轮对话上下文稀释**：在达到 20 轮以上的复杂修改对话中，虽然系统做了 12000 字符截断，但早期的指代信息可能丢失，需通过实验评估更优的滑动窗口总结策略。
 
 ### 9.4 业务规模变化时的扩展建议
@@ -1130,8 +1164,8 @@ flowchart LR
    - 阅读 [README.md](../README.md)：了解产品核心卖点与定位。
    - 阅读 [docs/SkillHub使用说明书.md](../docs/SkillHub使用说明书.md)：了解用户视角下的技能库、集合、多客户端发布、项目同步操作。
 2. **第二步（开发与工程规范）**：
-   - 阅读 [AGENTS.md](../AGENTS.md)：掌握唯一的开发目录、测试命令、构建与交付约定。
-   - 阅读 [docs/WORKSPACE_LAYOUT.md](../docs/WORKSPACE_LAYOUT.md)：理解开发环境、本地数据目录与打包产物的物理隔离。
+   - 参阅 [从源码运行](../README.md#从源码运行)，准备开发环境并执行检查与构建。
+   - 对照[本地数据位置](SkillHub使用说明书.md#13-本地数据位置)和[开发启动器](../scripts/run_dev.py)，区分个人配置、测试技能库和程序产物。
 3. **第三步（技术架构与内核实现）**：
    - **精读本文档（docs/ARCHITECTURE.md）第 1 至 4 节**：彻底掌握分层依赖、事务持久化机制与核心状态机。
    - 打开 [agent_runtime.py](../agent_runtime.py) 源码对照阅读第 3 节：理解 Agent Loop、`_tool_policy_error`、双重绑定与安全沙箱的每行代码。

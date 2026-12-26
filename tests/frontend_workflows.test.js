@@ -394,3 +394,173 @@ test('buildDisplaySkills caches unchanged inputs and invalidates on state change
   const third = h.context.buildDisplaySkills();
   assert.notEqual(third, first);
 });
+
+test('the project summary uses the compact bridge response when available', async () => {
+  const calls = [];
+  const h = harness({ window: { pywebview: { api: {
+    preview_sync_summary(project, selection) {
+      calls.push([project, ...selection]);
+      return { summary: { modify: 9 }, skill_summary: { delete: 3 } };
+    },
+    preview_sync() { throw new Error('Unexpected full preview'); },
+  } } } });
+  h.load(previewCode);
+  await h.context.refreshPendingSyncSummary();
+  assert.deepEqual(calls, [['project', 'a']]);
+  assert.equal(h.context.pendingSyncSummary.modify, 9);
+  assert.equal(h.context.pendingSyncSummary.removed_skill_count, 3);
+});
+
+test('switching projects reuses collection search text and replaces only project-specific rows', () => {
+  const members = Array.from({ length: 1000 }, (_, i) => ({
+    filename: 'child-' + i, collection: { id: 'tools', title: 'Kit' }, modified_at: i
+  }));
+  const h = harness({
+    skills: members, globalSkillTargetOptions: [], displaySkillsByFilename: new Map(),
+    projects: [{ path: 'project', project_skills: [{ filename: 'project-only' }] },
+      { path: 'other', project_rules: { filename: 'rules', project_rules: true } }],
+  });
+  h.load(section('function resolveCollectionDisplayMetadata(', 'function getCardFilename('));
+  const c = h.context;
+  const kit = c.buildDisplaySkills()[0];
+  assert.match(kit._searchText, /child-999/);
+  assert.equal(kit.modified_at, 999);
+  c.currentProjectPath = 'other';
+  assert.equal(c.buildDisplaySkills()[1], kit);
+  assert.deepEqual([...c.displaySkillsByFilename.keys()], ['rules', '@collection:tools']);
+  c.currentProjectPath = null;
+  assert.equal(c.buildDisplaySkills()[0], kit);
+  assert.equal(c.buildDisplaySkills().length, 1);
+  c.globalSkillTargetOptions = [{ id: 'new-target' }];
+  assert.equal(c.buildDisplaySkills()[0].global_target_states[0].id, 'new-target');
+  c.skills = members.slice(0, 5);
+  assert.doesNotMatch(c.buildDisplaySkills()[0]._searchText, /child-999/);
+});
+
+test('large collections render in batches, support keyboard loading and ignore stale observers', () => {
+  let rendered = [], observer, more, focused;
+  const list = {
+    replaceChildren() { rendered = []; },
+    append(item) { if (item.type === 'button') more = item; },
+  };
+  const document = {
+    createElement(tag) {
+      if (tag === 'button') return { remove() { more = null; } };
+      return { content: { querySelector: () => ({ focus() { focused = true; } }) } };
+    }
+  };
+  const h = harness({
+    activeCollectionId: 'tools', collectionModal: {}, collectionMembersList: list, document,
+    IntersectionObserver: class {
+      constructor(callback) { this.next = () => callback([{ isIntersecting: true }]); }
+      observe() { observer = this; }
+      disconnect() { this.disconnected = true; }
+    },
+    deactivateModal() {}, refreshIcons(root) { assert.ok(root); },
+  });
+  h.load(section('function renderCollectionMembers(', '// COLLECTION_PROJECT_MEMBER_TOGGLE_START'));
+  const members = Array.from({ length: 250 }, (_, i) => i);
+  h.context.renderCollectionMembers(members, false, item => rendered.push(item));
+  const firstBatch = rendered.length;
+  assert.ok(firstBatch > 0 && firstBatch <= 100);
+  observer.next();
+  assert.equal(rendered.length, 2 * firstBatch);
+  h.context.closeCollectionModal();
+  assert.ok(observer.disconnected);
+  const stale = observer;
+  h.context.IntersectionObserver = undefined;
+  h.context.renderCollectionMembers(members, false, item => rendered.push(item));
+  stale.next();
+  assert.equal(rendered.length, firstBatch);
+  document.activeElement = more;
+  for (let i = 0; more && i < 250; i++) more.onclick();
+  assert.equal(focused, true);
+  assert.deepEqual(rendered, members);
+  assert.equal(more, null);
+});
+
+test('a project member toggle preserves focus, marks the selection dirty and patches only its row', () => {
+  let change, enabled, updated;
+  const label = {};
+  const row = { classList: { toggle(_key, value) { enabled = value; } }, querySelector: () => label };
+  const h = harness({
+    collectionMembersList: { addEventListener(_event, handler) { change = handler; } },
+    activeCollectionId: 'tools', projectSelectionDirty: false,
+    getCollectionDisplaySkill: () => ({
+      filename: '@collection:tools',
+      collection_members: [{ filename: 'child', collection: { effective_enabled: true } }]
+    }),
+    updateSkillSelectionRows(names) { updated = [...names]; },
+    openCollectionModal() { throw new Error('The focused checkbox should survive'); },
+    syncBtn: { classList: { add() {} } }, queuePendingSyncSummary() {},
+  });
+  h.load(section('function resolveCollectionMemberProjectState(', 'function openCollectionModal('));
+  h.load(section('// COLLECTION_PROJECT_MEMBER_TOGGLE_START', '// COLLECTION_PROJECT_MEMBER_TOGGLE_END'));
+  const target = { matches: () => true, dataset: { filename: 'child' }, closest: () => row, checked: true };
+  change({ target });
+  assert.equal(enabled, true);
+  assert.equal(label.textContent, 'Enabled here');
+  assert.equal(h.context.projectSelectionDirty, true);
+  assert.deepEqual(updated, ['@collection:tools']);
+  target.checked = false;
+  change({ target });
+  assert.equal(enabled, false);
+  assert.equal(label.textContent, 'Disabled here');
+  assert.equal(h.context.enabledSkills.has('child'), false);
+});
+
+test('availability writes patch only the affected collection and preserve controller choices', async () => {
+  let change;
+  const members = ['tools', 'child', 'offscreen'].map(filename => ({
+    filename, collection: { controller: 'tools', controller_enabled: true,
+      is_controller: filename === 'tools', enabled: true, effective_enabled: true }
+  }));
+  const group = { filename: '@collection:tools', collection_id: 'tools', collection_members: members };
+  const rows = members.slice(0, 2).map(member => {
+    const toggle = { dataset: {filename: member.filename}, checked: true, matches: () => true };
+    const state = {};
+    return { toggle, state, dataset: toggle.dataset, classList: { toggle() {} },
+      querySelector: selector => selector === '.collection-member-state' ? state : toggle };
+  });
+  const writes = [];
+  const h = harness({
+    currentProjectPath: null, activeCollectionId: 'tools', skillsDirPath: {textContent: 'lib'},
+    collectionMembersList: {
+      addEventListener(_event, handler) { change = handler; },
+      querySelectorAll: () => rows,
+    },
+    getCollectionDisplaySkill: () => group,
+    window: { pywebview: { api: {
+      set_collection_member_enabled(id, filename, enabled) {
+        const request = deferred();
+        writes.push({id, filename, enabled, ...request});
+        return request.promise;
+      }
+    } } },
+    fetchSkills() { assert.fail('No whole-library read is needed'); },
+    openCollectionModal() { assert.fail('The modal should not be rebuilt'); },
+  });
+  h.load(section('function collectionAvailability(', 'function openCollectionModal('));
+  h.load(section('// COLLECTION_AVAILABILITY_TOGGLE_START', '// COLLECTION_AVAILABILITY_TOGGLE_END'));
+  rows[0].toggle.checked = false;
+  const pause = change({target: rows[0].toggle});
+  await settle();
+  writes[0].resolve({filename: 'tools', controller: 'tools', enabled_members: ['child', 'offscreen']});
+  await pause;
+  assert.equal(group.collection_enabled_count, 0);
+  assert.equal(group.collection_configured_count, 2);
+  assert.equal(rows[1].toggle.disabled, true);
+  assert.equal(rows[1].toggle.checked, true);
+  assert.equal(rows[1].state.textContent, 'Choice preserved');
+  assert.equal(members[2].collection.effective_enabled, false);
+
+  rows[0].toggle.checked = true;
+  const resume = change({target: rows[0].toggle});
+  await settle();
+  writes[1].resolve({filename: 'tools', controller: 'tools', enabled_members: ['tools', 'child', 'offscreen']});
+  await resume;
+  assert.equal(rows[1].toggle.disabled, false);
+  assert.equal(members[2].collection.effective_enabled, true);
+  assert.equal(group.collection_enabled_count, 3);
+  assert.equal(h.notices.some(notice => notice.type === 'error'), false);
+});

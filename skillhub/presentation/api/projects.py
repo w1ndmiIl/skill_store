@@ -9,9 +9,9 @@ from skillhub.domain.catalog import parse_markdown_metadata
 from skillhub.domain.display_summary import apply_local_summary
 from skillhub.domain.naming import normalize_relative_path
 from skillhub.domain.project_profile import read_profile
+from skillhub.domain.project_rules import ensure_rules
 from skillhub.infrastructure.display_sources import prefer_package_description
 from skillhub.infrastructure.filesystem import (
-    FileHashCache,
     get_file_md5,
     load_json_file,
     safe_real_child_path,
@@ -22,7 +22,7 @@ from skillhub.infrastructure.sync_status import (
     SYNC_STATE_DIR,
     check_dir_sync_status,
 )
-from skillhub.infrastructure.skill_reference import reference_sync_status
+from skillhub.infrastructure.skill_reference import ProjectHashCache, ReferenceSources, reference_sync_status
 from skillhub.infrastructure.json_store import file_lock
 from skillhub.settings import CONFIG_PATH
 from skillhub.infrastructure.sync_backups import central_backup_base, migrate_legacy_backups
@@ -37,22 +37,23 @@ class ProjectsApiMixin:
 
     def get_project(self, project_path: str):
         """Inspect one registered project without scanning unrelated projects."""
-        registered_path = self._registered_project_path(project_path)
-        if not registered_path:
+        requested = os.path.normcase(os.path.abspath(project_path or ""))
+        project = next((p for p in self.projects
+                        if os.path.normcase(os.path.abspath(p["path"])) == requested), None)
+        if not project:
             return {"error": "Project is not registered"}
-        project = next(
-            proj for proj in self.projects
-            if os.path.normcase(os.path.abspath(proj["path"]))
-            == os.path.normcase(registered_path)
-        )
         return self._collect_projects([project])[0]
+
+    def _project_hash_cache(self):
+        cache = getattr(self, "_project_status_hash_cache", None)
+        if cache is None or cache.library != os.path.normcase(os.path.abspath(self.skills_dir)):
+            cache = self._project_status_hash_cache = ProjectHashCache(self.skills_dir)
+        return cache
 
     def _collect_projects(self, projects):
         if not projects:
             return []
-        md5_cache = getattr(self, "_project_status_hash_cache", None)
-        if md5_cache is None:
-            md5_cache = self._project_status_hash_cache = FileHashCache()
+        md5_cache = self._project_hash_cache()
         global_skills = self._collect_skills(include_global_state=False)
         dir_skills = [skill for skill in global_skills if skill.get("is_dir", False)]
         file_skills = [skill for skill in global_skills if not skill.get("is_dir", False)]
@@ -64,23 +65,24 @@ class ProjectsApiMixin:
         }
         walk_cache = {}
         walk_lock = threading.RLock()
+        reference_sources = ReferenceSources(md5_cache)
         if len(projects) == 1:
             return [self._inspect_single_project(
                 projects[0], dir_skills, file_skills, bundle_collections,
-                md5_cache, walk_cache, walk_lock,
+                md5_cache, walk_cache, walk_lock, reference_sources,
             )]
         with ThreadPoolExecutor(max_workers=min(4, len(projects))) as executor:
             return list(executor.map(
                 lambda proj: self._inspect_single_project(
                     proj, dir_skills, file_skills, bundle_collections,
-                    md5_cache, walk_cache, walk_lock,
+                    md5_cache, walk_cache, walk_lock, reference_sources,
                 ),
                 projects,
             ))
 
     def _inspect_single_project(
         self, proj, dir_skills, file_skills, bundle_collections,
-        md5_cache, walk_cache, walk_lock,
+        md5_cache, walk_cache, walk_lock, reference_sources,
     ):
         path = proj["path"]
         state_paths = self._sync_state_paths(path)
@@ -88,12 +90,11 @@ class ProjectsApiMixin:
         preserved_files = sync_manifest.get("preserved_files", {})
         if not isinstance(preserved_files, dict):
             preserved_files = {}
-        managed_skills = sorted({
-            metadata.get("owner", "")
-            for metadata in sync_manifest.get("files", {}).values()
-            if metadata.get("owner")
-            and metadata.get("owner") != "__agents_index__"
-        })
+        managed_files = {}
+        for relative, metadata in sync_manifest.get("files", {}).items():
+            owner = metadata.get("owner", "")
+            if owner and owner != "__agents_index__":
+                managed_files.setdefault(owner, {})[relative] = metadata
         detached_skills = sorted({
             metadata.get("owner", "")
             for metadata in preserved_files.values()
@@ -108,7 +109,7 @@ class ProjectsApiMixin:
             "skills_status": {},
             "project_skills": [],
             "can_undo_sync": os.path.isfile(state_paths["last_transaction"]),
-            "managed_skills": managed_skills,
+            "managed_skills": sorted(managed_files),
             "detached_skills": detached_skills,
             "enabled_skills": (
                 sync_manifest.get("enabled_skills", [])
@@ -157,7 +158,10 @@ class ProjectsApiMixin:
                 if os.path.normcase(reference.get("source_root", "")) != os.path.normcase(os.path.abspath(global_fp)):
                     status = "out_of_sync"
                 else:
-                    status = reference_sync_status(path, fname, reference, sync_manifest, md5_cache)
+                    status = reference_sync_status(
+                        path, fname, reference, sync_manifest, md5_cache,
+                        sources=reference_sources, owned=managed_files.get(fname, {}),
+                    )
             elif is_standard and (
                 skills_dir_entries is None
                 or fname.casefold() not in skills_dir_entries
@@ -175,6 +179,7 @@ class ProjectsApiMixin:
                     standard_skill=is_standard,
                     ignored_relative_paths=ignored_relative_paths,
                     walk_cache=walk_cache,
+                    managed_paths=managed_files.get(fname),
                 )
             if bundle_collection and not is_standard:
                 readme_path = os.path.join(global_fp, "README.md")
@@ -318,11 +323,15 @@ class ProjectsApiMixin:
         target = safe_real_child_path(project_path, "AGENTS.md")
         available = bool(target and os.path.isfile(target))
         status = "empty"
+        maintenance = False
         if available:
             try:
                 with open(target, "rb") as handle:
                     data = handle.read(1_000_001)
-                status = read_profile(data.decode("utf-8-sig"))["status"] if len(data) <= 1_000_000 else "invalid"
+                if len(data) > 1_000_000:
+                    raise ValueError("AGENTS.md exceeds 1 MB")
+                profile = read_profile(data.decode("utf-8-sig"))
+                status, maintenance = profile["status"], profile["auto_maintenance"]
             except (OSError, ValueError):
                 status = "invalid"
         return {
@@ -332,7 +341,7 @@ class ProjectsApiMixin:
             "category": "Project rules", "tags": [], "emoji": "📌",
             "project_only": True, "project_rules": True, "is_dir": False,
             "project_path": project_path,
-            "available": available, "profile_status": status,
+            "available": available, "profile_status": status, "auto_maintenance": maintenance,
         }
 
     def get_project_rules_content(self, project_path):
@@ -359,12 +368,9 @@ class ProjectsApiMixin:
     def add_project_via_dialog(self):
         """Open native folder picker and add as project."""
         # Determine starting folder
-        start_dir = self.default_scan_dir if os.path.isdir(self.default_scan_dir) else "C:\\"
-        if self.projects:
-            last_path = self.projects[-1]["path"]
-            parent = os.path.dirname(last_path)
-            if os.path.isdir(parent):
-                start_dir = parent
+        recent = self.projects
+        parent = os.path.dirname(recent[-1]["path"]) if recent else ""
+        start_dir = next((p for p in (parent, self.default_scan_dir) if p and os.path.isdir(p)), "C:\\")
 
         try:
             result = self._window.create_file_dialog(
@@ -378,16 +384,32 @@ class ProjectsApiMixin:
         path = os.path.normpath(result[0])
         name = os.path.basename(path) or ("未命名项目" if self.language == "zh" else "Unnamed Project")
 
-        if any(p["path"].lower() == path.lower() for p in self.projects):
-            return {"error": "该项目已关联"}
-        saved = self._commit_config({"projects": [*self.projects, {"name": name, "path": path}]})
-        if saved.get("error"):
-            return saved
-        return {"name": name, "path": path}
+        project = {"name": name, "path": path}
+        with file_lock(CONFIG_PATH):
+            if self._registered_project_path(path):
+                return {"error": "该项目已关联" if self.language == "zh" else "Project already linked"}
+            saved = self._commit_config({"projects": [*self.projects, project]})
+            if saved.get("error"):
+                return saved
+        try:
+            with file_lock(path):
+                before = self._rules_snapshot(path)
+                read_profile(before["content"])
+                content = ensure_rules(before["content"], self.language)
+                if content != before["content"]:
+                    result = self.save_project_rules(path, content, before["version"])
+                    if result.get("error"):
+                        raise ValueError(result["error"])
+        except (OSError, ValueError) as exc:
+            warning = ("已关联，未能添加关键约定。请检查 AGENTS.md 后重新同步。"
+                       if self.language == "zh" else "Linked, but conventions could not be added. Check AGENTS.md and sync again. ")
+            return {**project, "rules_warning": warning + str(exc)}
+        return project
 
     def delete_project(self, path):
         """Remove project association (does NOT delete any files)."""
-        return self._commit_config({"projects": [p for p in self.projects if p["path"].lower() != path.lower()]})
+        with file_lock(CONFIG_PATH):
+            return self._commit_config({"projects": [p for p in self.projects if p["path"].lower() != path.lower()]})
 
     def reorder_projects(self, paths):
         """Persist an exact permutation, preserving all project metadata."""

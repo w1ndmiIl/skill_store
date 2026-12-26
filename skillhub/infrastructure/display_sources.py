@@ -5,7 +5,7 @@ import os
 
 import yaml
 
-from skillhub.domain.display_summary import has_chinese_description
+from skillhub.domain.display_summary import brief_chinese_description, has_chinese_description
 from .filesystem import is_path_reparse_point, safe_real_child_path
 
 
@@ -24,7 +24,7 @@ def _short_description(path, signature):
     if isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str":
         text = " ".join(node.value.split())
         if has_chinese_description(text):
-            return text
+            return brief_chinese_description(text)
     return ""
 
 

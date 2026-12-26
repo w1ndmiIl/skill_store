@@ -1,5 +1,6 @@
 """Agent runtime assembly and lifecycle endpoints."""
 
+from .agent_conventions import ProjectConventions
 from agent_runtime import (
     AgentRuntime,
     OpenAICompatibleModel,
@@ -409,6 +410,7 @@ class AgentRuntimeApiMixin:
             self._agent_recorder,
             max_steps=32,
             language=self.language,
+            project_conventions=ProjectConventions(self),
         )
 
     def _agent_conversation_context(self, session_id):

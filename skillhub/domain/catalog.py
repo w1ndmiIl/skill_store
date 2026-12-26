@@ -3,10 +3,10 @@
 import os
 import re
 
-from skillhub.domain.frontmatter import (
-    get_markdown_frontmatter_category,
-    split_markdown_frontmatter,
-)
+from skillhub.domain.frontmatter import split_display_frontmatter
+
+
+
 def parse_markdown_metadata(file_path: str) -> dict:
     filename = os.path.basename(file_path)
     default_title = os.path.splitext(filename)[0]
@@ -26,7 +26,7 @@ def parse_markdown_metadata(file_path: str) -> dict:
     except Exception:
         return metadata
 
-    frontmatter, _body = split_markdown_frontmatter(content)
+    frontmatter, _body = split_display_frontmatter(content)
     if frontmatter:
         metadata["title"] = (
             frontmatter.get("title")
@@ -34,7 +34,7 @@ def parse_markdown_metadata(file_path: str) -> dict:
             or metadata["title"]
         )
         metadata["emoji"] = frontmatter.get("emoji") or metadata["emoji"]
-        metadata["category"] = get_markdown_frontmatter_category(content) or metadata["category"]
+        metadata["category"] = frontmatter.get("category") or metadata["category"]
         if frontmatter.get("tags"):
             metadata["tags"] = [
                 item.strip()

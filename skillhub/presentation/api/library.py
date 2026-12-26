@@ -33,8 +33,10 @@ from skillhub.infrastructure.filesystem import (
     safe_real_child_path,
 )
 
+from .skill_origins import SkillOriginsMixin, registered_origin
 
-class LibraryApiMixin:
+
+class LibraryApiMixin(SkillOriginsMixin):
     """Manage the active local Skill library."""
 
     def _library_metadata_snapshot(self):
@@ -154,7 +156,7 @@ class LibraryApiMixin:
                     "target_filename": os.path.basename(relative_path),
                 })
                 if include_global_state:
-                    meta.update(self._codex_global_skill_state(virtual_id, source))
+                    meta.update(self._codex_global_skill_state(virtual_id, source, parent))
                 skills.append(meta)
 
         display_localizations = self._load_display_localizations()
@@ -191,7 +193,7 @@ class LibraryApiMixin:
                     {},
                 )
                 if member_locale:
-                    skills_by_name[member].pop("display_description_source", None)
+                    skills_by_name[member]["display_description_source"] = "builtin"
                     skills_by_name[member]["display_title"] = (
                         member_locale.get("title")
                         or skills_by_name[member]["title"]
@@ -209,7 +211,8 @@ class LibraryApiMixin:
                         "description",
                         "",
                     ),
-                    "members": members,
+                    # The UI groups rows by collection id. Repeating every name
+                    # on every member makes the desktop bridge payload quadratic.
                     "member_count": len(members),
                     "enabled": member in enabled_members,
                     "effective_enabled": (
@@ -219,6 +222,8 @@ class LibraryApiMixin:
                     "is_controller": member == controller,
                     "controller_enabled": controller_enabled,
                 }
+        if include_global_state:
+            self._attach_skill_origins(skills)
         return skills
 
     def get_skill_content(self, filename):
@@ -434,7 +439,7 @@ class LibraryApiMixin:
         }
 
     def delete_skill(self, filename):
-        with file_lock(self.skills_dir):
+        with self._tracking_lock(), file_lock(self.skills_dir):
             return self._delete_skill(filename)
 
     def _delete_skill(self, filename):
@@ -502,10 +507,13 @@ class LibraryApiMixin:
                 if not trash_item:
                     shutil.rmtree(trash_root, ignore_errors=True)
                     return {"error": "Invalid trash item path"}
+                index = load_json_file(self._library_index_path(), {})
+                entry = index.get("entries", {}).get(filename) if isinstance(index, dict) else None
                 atomic_write_json(os.path.join(trash_root, "metadata.json"), {
                     "version": 1,
                     "filename": filename,
                     "deleted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "origin": registered_origin(None, entry),
                     "collections": collection_snapshot,
                     "global_targets_were_enabled": global_targets_were_enabled,
                     "codex_global_was_enabled": "codex" in global_targets_were_enabled,
@@ -536,6 +544,7 @@ class LibraryApiMixin:
                 if changed:
                     state["collections"] = retained
                     self._save_skill_collections(state)
+                self._move_skill_tracking(filename, trash_root, snapshot)
                 return {
                     "ok": True,
                     "filename": filename,
@@ -564,7 +573,7 @@ class LibraryApiMixin:
                     "recovery_path": trash_root if retained or rollback_errors else ""}
 
     def restore_deleted_skill(self, trash_token: str):
-        with file_lock(self.skills_dir):
+        with self._tracking_lock(), file_lock(self.skills_dir):
             return self._restore_deleted_skill(trash_token)
 
     def _restore_deleted_skill(self, trash_token: str):
@@ -604,7 +613,8 @@ class LibraryApiMixin:
                         existing["members"] = list(dict.fromkeys([*existing.get("members", []), *restored_members]))
                         existing["enabled_members"] = list(dict.fromkeys([*existing.get("enabled_members", []), *[m for m in old.get("enabled_members", []) if m in restored_members]]))
                 self._save_skill_collections(current)
-            self._register_library_entry(filename, source="restored")
+            self._register_library_entry(filename, source="restored", origin=metadata.get("origin"))
+            self._move_skill_tracking(filename, trash_root, snapshot, restore=True)
             warning = ""
             enabled_targets = metadata.get("global_targets_were_enabled", [])
             if not isinstance(enabled_targets, list):

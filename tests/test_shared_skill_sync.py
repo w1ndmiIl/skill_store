@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,10 @@ from unittest import mock
 
 from main import Api
 from skillhub.infrastructure.config_repository import ConfigRepository
+from skillhub.infrastructure import skill_reference
 from skillhub.infrastructure.skill_reference import REFERENCE_MANIFEST
+from skillhub.infrastructure.skill_resources import walk_skill_resources
+from skillhub.infrastructure.sync_preview import sync_target_path
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,6 +142,119 @@ class SharedSkillSyncTests(unittest.TestCase):
             result = self.api.sync_skills(str(self.project), ["demo"], preview_token=preview["plan_token"])
         self.assertTrue(result["ok"])
         self.assertEqual(len(reads), 1)
+
+    def test_shared_status_scans_source_once_per_batch_but_checks_each_destination(self):
+        self.apply()
+        others = [self.root / name for name in ("second", "third")]
+        for project in others:
+            shutil.copytree(self.project, project)
+            self.api.projects.append({"name": project.name, "path": str(project)})
+        self.write(others[1] / ".agent/skills/demo/SKILL.md", "# Local changes")
+        with mock.patch.object(skill_reference, "skill_inventory", wraps=skill_reference.skill_inventory) as scan:
+            status = [p["skills_status"]["demo"] for p in self.api.get_projects()]
+            self.assertEqual(status, ["synced", "synced", "out_of_sync"])
+            self.assertEqual(scan.call_count, 1)
+            self.write(self.skill / "templates/nested/new.svg", "<svg/>")
+            self.assertTrue(all(p["skills_status"]["demo"] == "out_of_sync" for p in self.api.get_projects()))
+            self.assertEqual(scan.call_count, 2)
+
+    def test_changed_asset_only_rereads_that_file_and_invalidates_on_delete_and_replace(self):
+        self.apply()
+        asset = self.skill / "templates/icon.svg"
+        replacement = self.skill / "temp.svg"
+        before = asset.stat()
+        self.write(replacement, "<svg!>\n")
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(replacement, asset)
+        self.assertEqual(asset.stat().st_size, before.st_size)
+        with mock.patch.object(skill_reference, "get_file_md5", wraps=skill_reference.get_file_md5) as read:
+            changed = self.api.preview_sync(str(self.project), ["demo"])
+            read.assert_called_once_with(str(asset), None)
+            self.assertGreater(changed["summary"]["modify"], 0)
+            read.reset_mock()
+            asset.unlink()
+            with mock.patch("skillhub.presentation.api.project_sync.LARGE_SKILL_FILE_COUNT", 3):
+                removed = self.api.preview_sync(str(self.project), ["demo"])
+            self.assertNotEqual(changed["plan_token"], removed["plan_token"])
+            read.assert_not_called()
+
+    def test_shared_assets_do_not_evict_individual_project_file_cache(self):
+        self.apply()
+        cache = self.api._project_status_hash_cache
+        self.assertEqual(cache.asset_count, 5)
+        cache.entries.clear()
+        with mock.patch.object(skill_reference, "get_file_md5", side_effect=AssertionError("asset reread")):
+            self.assertEqual(self.api.preview_sync(str(self.project), ["demo"])["summary"]["modify"], 0)
+        with mock.patch.object(cache, "MAX_ASSETS", 5):
+            second = self.library / "second"
+            shutil.copytree(self.skill, second)
+            self.api.preview_sync(str(self.project), ["demo", "second"])
+            self.assertEqual(len(cache.packages), 1)
+            self.assertEqual(cache.asset_count, 5)
+            self.assertIn(os.path.normcase(str(second)), cache.packages)
+
+    def test_sparse_legacy_files_keep_modified_conflicts_and_prune_missing_branches(self):
+        self.apply()
+        source = self.skill / "templates/icon.svg"
+        target = self.project / ".agent/skills/demo/templates/icon.svg"
+        self.write(target, "local edit")
+        self.write(self.skill / "templates/unrelated/large.dat", "absent")
+        with mock.patch("os.scandir", wraps=os.scandir) as scan:
+            preview = self.api.preview_sync(str(self.project), [])
+        scanned = {os.fspath(call.args[0]) for call in scan.call_args_list}
+        self.assertNotIn(str(self.skill / "templates/unrelated"), scanned)
+        self.assertNotIn(str(self.skill / "scripts"), scanned)
+        change = next(item for item in preview["changes"] if item["path"].endswith("/icon.svg"))
+        self.assertTrue(change["conflict"])
+        self.assertEqual(change["reason_code"], "unmanaged_modified_copy")
+        self.assertTrue(self.api.sync_skills(str(self.project), [], preview_token=preview["plan_token"])["requires_confirmation"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "local edit")
+        shutil.copyfile(source, target)
+        matching = self.api.preview_sync(str(self.project), [])
+        self.assertFalse(matching["has_conflicts"])
+        self.assertIn("unmanaged_matching_copy", [item["reason_code"] for item in matching["changes"]])
+
+    def test_full_copy_detects_removed_source_but_ignores_unmanaged_project_assets(self):
+        with mock.patch("skillhub.presentation.api.project_sync.LARGE_SKILL_FILE_COUNT", 2000):
+            self.apply()
+            target = self.project / ".agent/skills/demo/templates"
+            self.write(target / "project-only.svg", "<svg/>")
+            self.assertEqual(self.api.get_project(str(self.project))["skills_status"]["demo"], "synced")
+            (self.skill / "templates/icon.svg").unlink()
+            self.assertEqual(self.api.get_project(str(self.project))["skills_status"]["demo"], "out_of_sync")
+            self.assertEqual(self.apply()["summary"]["delete"], 1)
+            self.assertTrue((target / "project-only.svg").is_file())
+            self.assertEqual(self.api.get_project(str(self.project))["skills_status"]["demo"], "synced")
+
+    def test_preview_revalidates_parent_directories_and_excludes_reparse_points(self):
+        project = str(self.project)
+        parent = self.project / "demo"
+        seen = {}
+        self.assertFalse(sync_target_path(project, "../outside", seen))
+        self.assertEqual(sync_target_path(project, "demo/missing", seen), str(parent / "missing"))
+        parent.mkdir()
+        self.assertEqual(sync_target_path(project, "demo/new", seen), str(parent / "new"))
+        parent.rmdir()
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(self.skill), str(parent))
+            self.addCleanup(os.rmdir, parent)
+        else:
+            os.symlink(self.skill, parent, target_is_directory=True)
+        self.assertFalse(sync_target_path(project, "demo/SKILL.md", seen))
+        self.assertFalse(sync_target_path(project, "demo/SKILL.md"))
+        self.assertFalse(sync_target_path(project, "demo", seen))
+        self.assertNotIn("demo", next(walk_skill_resources(project))[1])
+
+    def test_live_counts_match_full_previews_without_disclosing_a_plan_or_token(self):
+        self.apply()
+        self.write(self.project / ".agent/skills/demo/SKILL.md", "# User changes")
+        for selection in (["demo"], []):
+            with self.subTest(selection=selection):
+                full = self.api.preview_sync(str(self.project), selection)
+                short = self.api.preview_sync_summary(str(self.project), selection)
+                self.assertEqual(short, {key: full[key] for key in ("ok", "summary", "skill_summary")})
+        self.assertIn("error", self.api.preview_sync_summary(str(self.root), []))
 
     def test_source_removed_or_library_moved_reports_out_of_sync(self):
         self.apply()

@@ -32,7 +32,7 @@ async function openProjectRulesEditor(project){
   const state={project,version:null,original:'',ready:false,busy:true,proposal:null};rulesEditorState=state;
   document.getElementById('rules-editor-title').textContent=uiText('编辑项目开发规约 · AGENTS.md','Edit project rules · AGENTS.md');
   document.getElementById('rules-editor-path').textContent=project;
-  document.getElementById('rules-editor-note').textContent=uiText('此文件仅由你手动保存；AI 自动优化不会修改它。授权 AI 起草后仍需审阅并手动保存。固定规约请写在 SkillHub 自动维护区块之外。','Only your manual Save writes this file. Automatic AI optimization is disabled. Authorized AI produces drafts for review and manual saving. Keep fixed rules outside the SkillHub-managed section.');
+  document.getElementById('rules-editor-note').textContent=uiText('手写规约请放在标记区外。AI 可按需维护“项目关键约定”，同步只更新技能索引和缺失的维护说明。全文起草仍需你审阅并保存。','Keep manual rules outside the marked sections. AI can maintain project conventions. Sync refreshes the index and adds missing guidance. Review and save full-document drafts yourself.');
   document.getElementById('rules-edit-tab').textContent=uiText('编辑','Edit');document.getElementById('rules-preview-tab').textContent=uiText('预览','Preview');
   document.getElementById('rules-editor-close').setAttribute('aria-label',uiText('关闭规约编辑器','Close rules editor'));
   rulesSave.textContent=uiText('保存规约','Save rules');rulesAi.textContent=uiText('授权 AI 起草','Authorize AI draft');rulesReload.textContent=uiText('重新载入磁盘版本','Reload disk version');rulesUseAi.textContent=uiText('使用 AI 草稿（未保存）','Use AI draft (unsaved)');

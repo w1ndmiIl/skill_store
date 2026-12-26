@@ -1,11 +1,53 @@
 """Public, hash-bound view of a project synchronization plan."""
 
+from collections import Counter
+import hashlib
 import json
+import os
+import stat
 
-from .filesystem import get_bytes_md5
+from .filesystem import safe_child_path, safe_real_child_path
 
 
-def build_sync_preview(plan: dict) -> dict:
+def sync_target_path(project, relative, preview_dirs=None):
+    """Reuse verified parent directories only within a read-only preview.
+
+    A full apply resolves every destination from scratch. During preview, check
+    each parent's identity and still fully resolve links and reparse points.
+    """
+    if preview_dirs is None:
+        return safe_real_child_path(project, relative)
+    target = safe_child_path(project, relative)
+    if not target:
+        return ""
+    parent = os.path.dirname(target)
+    try:
+        directory = os.stat(parent)
+        if not directory.st_ino:
+            return safe_real_child_path(project, relative)
+        identity = directory.st_dev, directory.st_ino
+    except FileNotFoundError:
+        identity = None
+    except OSError:
+        return safe_real_child_path(project, relative)
+
+    if parent not in preview_dirs or preview_dirs[parent] != identity:
+        if not safe_real_child_path(project, os.path.relpath(parent, project)):
+            return ""
+        preview_dirs[parent] = identity
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return target
+    except OSError:
+        return safe_real_child_path(project, relative)
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        return safe_real_child_path(project, relative)
+    return target
+
+
+def build_sync_preview(plan: dict, *, summary_only=False) -> dict:
     if plan.get("error"):
         return {"error": plan["error"]}
     summary = {
@@ -20,15 +62,18 @@ def build_sync_preview(plan: dict) -> dict:
     changes = []
     skill_owners = {action: set() for action in summary if action != "conflict"}
     removal_counts = {}
+    enabled = set(plan["enabled_skills"])
     for item in plan["changes"]:
         summary[item["action"]] += 1
         owner = item.get("owner", "")
         if owner and owner != "__agents_index__":
             skill_owners[item["action"]].add(owner)
-            if item["action"] == "delete" and owner not in plan["enabled_skills"]:
+            if item["action"] == "delete" and owner not in enabled:
                 removal_counts[owner] = removal_counts.get(owner, 0) + 1
         if item["conflict"]:
             summary["conflict"] += 1
+        if summary_only:
+            continue
         changes.append({
             "path": item["path"],
             "action": item["action"],
@@ -42,6 +87,16 @@ def build_sync_preview(plan: dict) -> dict:
         })
     scope_conflicts = list(plan.get("scope_conflicts", []))
     summary["conflict"] += len(scope_conflicts)
+    counts = {
+        "ok": True,
+        "summary": summary,
+        "skill_summary": {
+            **{action: len(owners) for action, owners in skill_owners.items()},
+            "delete": len(removal_counts),
+        },
+    }
+    if summary_only:
+        return counts
     token_payload = {
         "enabled_skills": plan["enabled_skills"],
         "sync_mode": plan.get("sync_mode", "auto"),
@@ -61,27 +116,25 @@ def build_sync_preview(plan: dict) -> dict:
             for item in plan["changes"]
         ],
     }
-    plan_token = get_bytes_md5(
+    # The SkillOps sync tool binds approval to a 64-character plan digest.
+    plan_token = hashlib.sha256(
         json.dumps(token_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    )
+    ).hexdigest()
     restricted_bundle_files = [
         item["path"]
         for item in plan["changes"]
         if item["requires_bundle_authorization"]
         and item["action"] in ("add", "modify")
     ]
+    references = plan.get("references", {})
+    file_counts = Counter(spec["owner"] for spec in plan["desired"].values()) if references else {}
     return {
-        "ok": True,
-        "summary": summary,
-        "skill_summary": {
-            **{action: len(owners) for action, owners in skill_owners.items()},
-            "delete": len(removal_counts),
-        },
+        **counts,
         "sync_mode": plan.get("sync_mode", "auto"),
+        "adds_project_rules": bool(plan.get("desired", {}).get("AGENTS.md", {}).get("adds_project_rules")),
         "shared_skills": [
-            {"filename": owner, **record,
-             "project_file_count": sum(spec["owner"] == owner for spec in plan["desired"].values())}
-            for owner, record in sorted(plan.get("references", {}).items())
+            {"filename": owner, **record, "project_file_count": file_counts[owner]}
+            for owner, record in sorted(references.items())
         ],
         "removed_skills": [
             {"filename": owner, "file_count": count}

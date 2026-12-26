@@ -6,6 +6,7 @@ from .skill_resources import walk_skill_resources
 from skillhub.infrastructure.filesystem import (
     get_file_md5,
     normalize_relative_path,
+    safe_real_child_path,
 )
 
 
@@ -21,13 +22,43 @@ def _walk_source_entries(src_dir: str, walk_cache: dict = None) -> list:
             return cached
     entries = []
     for root, _dirs, files in walk_skill_resources(src_dir):
+        folder = os.path.relpath(root, src_dir)
         for f in files:
-            src_file = os.path.join(root, f)
-            rel_path = os.path.relpath(src_file, src_dir)
-            entries.append((src_file, rel_path, f))
+            rel_path = f if folder == "." else os.path.join(folder, f)
+            entries.append((os.path.join(root, f), rel_path, f))
     if walk_cache is not None:
         walk_cache[key] = entries
     return entries
+
+
+def existing_standard_resources(source_root, project_path, base):
+    """Only visit source branches also present in a disabled project's copy.
+
+    A shared entry may own just a handful of files out of thousands. Filter
+    candidates by directory listing, retaining the normal per-target safety and
+    ownership checks in the planner for every file that actually exists.
+    """
+    for root, dirs, files in walk_skill_resources(source_root):
+        folder = os.path.relpath(root, source_root)
+        parent = base if folder == "." else os.path.join(base, folder)
+        destination = safe_real_child_path(project_path, parent)
+        if not destination:
+            dirs.clear()
+            continue
+        try:
+            with os.scandir(destination) as entries:
+                present = {os.path.normcase(entry.name) for entry in entries}
+        except (FileNotFoundError, NotADirectoryError):
+            dirs.clear()
+            continue
+        except OSError:
+            # Fall back to the per-file checks if we cannot list the directory.
+            pass
+        else:
+            dirs[:] = [d for d in dirs if os.path.normcase(d) in present]
+            files = [f for f in files if os.path.normcase(f) in present]
+        for name in files:
+            yield os.path.join(parent, name), os.path.join(root, name)
 
 
 def check_dir_sync_status(
@@ -38,6 +69,7 @@ def check_dir_sync_status(
     standard_skill: bool = False,
     ignored_relative_paths: set = None,
     walk_cache: dict = None,
+    managed_paths: dict = None,
 ) -> str:
     """
     Check the synchronization status of a folder skill in a project.
@@ -53,7 +85,6 @@ def check_dir_sync_status(
     total_files = 0
     matched_files = 0
     missing_files = 0
-    mismatched_files = 0
 
     destination_root = (
         os.path.join(dst_root, ".agent", "skills", os.path.basename(src_dir))
@@ -62,6 +93,10 @@ def check_dir_sync_status(
     )
     if standard_skill and not os.path.isdir(destination_root):
         return "unloaded"
+    obsolete = {}
+    if standard_skill and managed_paths:
+        prefix = ".agent/skills/" + os.path.basename(src_dir).casefold() + "/"
+        obsolete = {normalize_relative_path(path).casefold(): path for path in managed_paths}
     ignored = {
         normalize_relative_path(path).lower()
         for path in (ignored_relative_paths or set())
@@ -75,6 +110,8 @@ def check_dir_sync_status(
             continue
 
         total_files += 1
+        if obsolete:
+            obsolete.pop(prefix + normalize_relative_path(rel_path).casefold(), None)
         dst_file = os.path.join(destination_root, rel_path)
 
         if os.path.exists(dst_file):
@@ -98,9 +135,13 @@ def check_dir_sync_status(
     if total_files == 0:
         return "unloaded"
     if matched_files == total_files:
+        # A source deletion leaves a pending removal only for a managed copy.
+        # Unrelated project-local resources never make a Skill stale.
+        for relative in obsolete.values():
+            target = safe_real_child_path(dst_root, relative)
+            if target and os.path.isfile(target):
+                return "out_of_sync"
         return "synced"
-    if matched_files > 0 or mismatched_files > 0:
-        return "out_of_sync"
     return "unloaded"
 
 def _matches_standalone_skill(skills_dir: str, filename: str, dst_file: str, md5_cache: dict = None) -> bool:

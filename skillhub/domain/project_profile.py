@@ -3,6 +3,7 @@
 import re
 
 from .agent_index import AGENTS_MANAGED_END, AGENTS_MANAGED_START
+from .project_rules import RULES_END, RULES_START, rules_span
 
 
 FIELDS = {
@@ -32,9 +33,12 @@ def read_profile(text):
     """Only read explicitly marked fields. Unmarked prose belongs to the author."""
     index = _span(text, AGENTS_MANAGED_START, AGENTS_MANAGED_END)
     section = _span(text, START, END)
+    rules = rules_span(text)
     if index and section and index[0] < section[1] and section[0] < index[1]:
         raise ValueError(INVALID)
     manual = text if not index else text[:index[0]] + text[index[1]:]
+    if rules:
+        manual = manual.replace(text[rules[0]:rules[1]], "", 1)
     fields = dict.fromkeys(FIELDS, "")
     language = None
     if section:
@@ -55,7 +59,7 @@ def read_profile(text):
     if PREFIX in manual or text.count(PREFIX) != (2 + sum(bool(v) for v in fields.values()) if section else 0):
         raise ValueError(INVALID)
     return {
-        "fields": fields, "has_manual": bool(manual.strip()),
+        "fields": fields, "has_manual": bool(manual.strip()), "auto_maintenance": bool(rules),
         "status": "configured" if section else "manual" if manual.strip() else "empty",
         "language": language, "section": section, "index": index,
     }
@@ -72,7 +76,7 @@ def merge_profile(text, fields, language):
     sections = []
     for key, titles in FIELDS.items():
         value = fields[key]
-        if not isinstance(value, str) or any(token in value for token in (PREFIX, "AI_SKILL_HUB:", "\x00")):
+        if not isinstance(value, str) or any(token in value for token in (PREFIX, "AI_SKILL_HUB:", RULES_START, RULES_END, "\x00")):
             raise ValueError("请移除保留的区块标记 / Reserved marker in project settings")
         if value.strip():
             value = value.replace("\r\n", "\n").replace("\r", "\n").strip("\n")

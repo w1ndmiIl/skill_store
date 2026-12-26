@@ -3,6 +3,7 @@
 import os
 
 from skillhub.domain.naming import normalize_relative_path
+from skillhub.domain.project_rules import RULES_START, rules_span
 
 
 AGENTS_MANAGED_START = "<!-- AI_SKILL_HUB:START -->"
@@ -88,14 +89,18 @@ def build_agents_managed_section(metadata: list, language: str) -> str:
 
 def merge_agents_managed_section(existing: str, managed_section: str) -> str:
     """Replace only the app-owned AGENTS section and preserve user content."""
+    rules_span(existing)
+    newline = "\r\n" if "\r\n" in existing else "\n"
+    managed_section = managed_section.replace("\r\n", "\n").replace("\n", newline)
     start = existing.find(AGENTS_MANAGED_START)
     end = existing.find(AGENTS_MANAGED_END)
+    if existing.count(AGENTS_MANAGED_START) != existing.count(AGENTS_MANAGED_END) or (
+        existing.count(AGENTS_MANAGED_START) > 1 or end < start
+    ):
+        raise ValueError("AGENTS.md 技能索引标记异常 / Invalid Skill index markers")
     if start >= 0 and end >= start:
         end += len(AGENTS_MANAGED_END)
-        before = existing[:start].rstrip()
-        after = existing[end:].lstrip("\r\n")
-        parts = [part for part in (before, managed_section, after.rstrip()) if part]
-        return "\n\n".join(parts).rstrip() + "\n"
+        return existing[:start] + managed_section + existing[end:]
 
     legacy_generated = (
         ("AI Skill Hub Manager" in existing or "SkillHub" in existing)
@@ -105,6 +110,9 @@ def merge_agents_managed_section(existing: str, managed_section: str) -> str:
             or "当前项目已启用的开发技能" in existing
         )
     )
-    if (legacy_generated and "<!-- SKILLHUB_PROJECT:" not in existing) or not existing.strip():
-        return managed_section.rstrip() + "\n"
-    return existing.rstrip() + "\n\n" + managed_section.rstrip() + "\n"
+    if legacy_generated and "<!-- SKILLHUB_PROJECT:" not in existing and RULES_START not in existing:
+        return managed_section.rstrip() + newline
+    gap = "" if not existing.lstrip("\ufeff") or existing.endswith(newline * 2) else (
+        newline if existing.endswith(newline) else newline * 2
+    )
+    return existing + gap + managed_section.rstrip() + newline

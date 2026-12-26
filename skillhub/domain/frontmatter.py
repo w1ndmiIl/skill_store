@@ -67,39 +67,56 @@ def split_markdown_frontmatter_source(content: str) -> tuple:
     return raw_frontmatter, body, True
 
 
-def _category_fields(raw_frontmatter: str) -> list:
-    """Locate legacy and metadata.category fields without rewriting YAML."""
-    document = yaml.compose(raw_frontmatter)
+def _display_mappings(raw_frontmatter: str) -> list:
+    """Read only the document and its direct metadata mapping, in priority order."""
+    document = yaml.compose(raw_frontmatter, Loader=yaml.SafeLoader)
     if not isinstance(document, yaml.MappingNode):
         return []
-    fields = []
     mappings = [document]
     for key, value in document.value:
         if key.value == "metadata" and isinstance(value, yaml.MappingNode):
             mappings.append(value)
-    for mapping in mappings:
+    return mappings
+
+
+def _category_fields(raw_frontmatter: str) -> list:
+    """Locate legacy and metadata.category fields without rewriting YAML."""
+    fields = []
+    for mapping in _display_mappings(raw_frontmatter):
         for index, (key, value) in enumerate(mapping.value):
             if key.value == "category":
                 fields.append((mapping, index, key, value))
     return fields
 
 
-def get_markdown_frontmatter_category(content: str) -> str:
-    """Prefer a nonempty legacy category, then the direct metadata category."""
-    raw, _body, valid = split_markdown_frontmatter_source(content)
+def split_display_frontmatter(content: str) -> tuple:
+    """Expose compatible metadata.* fields to the catalog without altering Skill source."""
+    header, body = split_markdown_frontmatter(content)
+    raw, _, valid = split_markdown_frontmatter_source(content)
     if not valid:
-        return ""
+        return header, body
     try:
-        for _mapping, _index, _key, value in _category_fields(raw):
+        mappings = _display_mappings(raw)
+    except (yaml.YAMLError, RecursionError):
+        return header, body  # Existing loosely formatted entries.
+    header.pop("category", None)
+    for mapping in mappings:
+        for key, value in mapping.value:
+            field = key.value
+            if field not in ("category", "title", "emoji", "tags", "description_zh", "description-zh"):
+                continue
+            if header.get(field):
+                continue
             if isinstance(value, yaml.ScalarNode) and value.tag == "tag:yaml.org,2002:str":
-                category = value.value.strip()
-                if category:
-                    return category
-    except yaml.YAMLError:
-        # Retain support for existing loosely formatted legacy frontmatter.
-        metadata, _body = split_markdown_frontmatter(content)
-        return str(metadata.get("category") or "").strip()
-    return ""
+                header[field] = value.value.strip()
+            elif field == "tags" and isinstance(value, yaml.SequenceNode):
+                header[field] = ", ".join(v.value for v in value.value if isinstance(v, yaml.ScalarNode))
+    return header, body
+
+
+def get_markdown_frontmatter_category(content: str) -> str:
+    header, _ = split_display_frontmatter(content)
+    return header.get("category", "")
 
 
 def set_markdown_frontmatter_category(content: str, category: str) -> str:

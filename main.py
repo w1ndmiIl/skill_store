@@ -148,6 +148,7 @@ from skillhub.presentation.api.import_candidates import ImportCandidatesApiMixin
 from skillhub.presentation.api.import_preparation import ImportPreparationApiMixin
 from skillhub.presentation.api.library import LibraryApiMixin
 from skillhub.presentation.api.skill_editor import SkillEditorApiMixin
+from skillhub.presentation.api.skill_updates import SkillUpdatesApiMixin
 from skillhub.presentation.api.project_sync import ProjectSyncApiMixin
 from skillhub.presentation.api.projects import ProjectsApiMixin
 
@@ -177,6 +178,7 @@ class Api(
     ChatApiMixin,
     AiSkillsApiMixin,
     SkillEditorApiMixin,
+    SkillUpdatesApiMixin,
     LibraryApiMixin,
     CollectionsApiMixin,
     ImportPreparationApiMixin,
@@ -194,6 +196,9 @@ class Api(
         self.projects = config.get("projects", [])
         self.language = config.get("language", "zh")
         self.theme = config.get("theme", "light")
+        self.auto_check_updates = config.get("auto_check_updates", True) is True
+        self.silent_updates = config.get("silent_updates", False) is True
+        self.sync_after_updates = config.get("sync_after_updates", False) is True
         self.default_scan_dir = config.get("default_scan_dir", os.path.expanduser("~"))
         self.deepseek_api_key = config.get("deepseek_api_key", "")
         self.deepseek_model = config.get("deepseek_model", "deepseek-flash")
@@ -250,7 +255,7 @@ if __name__ == "__main__":
         width=1280,
         height=840,
         min_size=(720, 620),
-        background_color='#0e1014' if api.theme == 'dark' else '#e7eaef',
+        background_color='#212121' if api.theme == 'dark' else '#ffffff',
         text_select=True,
     )
     api.set_window(window)

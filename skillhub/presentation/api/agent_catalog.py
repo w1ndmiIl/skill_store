@@ -738,6 +738,7 @@ class AgentCatalogApiMixin:
                 source="runtime",
             )
             self._queue_import_descriptions([target_name])
+            self._remember_update_sources({target_name: f"https://skillhub.cn/skills/{slug}"})
             return {
                 "ok": True,
                 "slug": slug,

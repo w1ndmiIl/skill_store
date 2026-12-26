@@ -9,6 +9,7 @@ import re
 import requests
 from ddgs import DDGS
 
+from skillhub.domain.display_summary import CHINESE_DESCRIPTION_STYLE
 from skillhub.domain.frontmatter import (
     preserve_frontmatter_with_missing_fields,
     remove_markdown_frontmatter_field,
@@ -72,7 +73,7 @@ class AiSkillsApiMixin:
 title: <简洁的技能标题>
 emoji: <一个最贴切的emoji>
 tags: <3-5个分类标签，逗号分隔>
-description: <一句话描述这个技能的用途>
+description: <{CHINESE_DESCRIPTION_STYLE if lang == 'zh' else "Describe the task, result and when to use it in one sentence."}>
 
 ## 🎯 核心规范
 <具体的开发指南、规范条目，至少3条，用markdown列表>

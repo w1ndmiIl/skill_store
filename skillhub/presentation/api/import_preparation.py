@@ -187,6 +187,7 @@ class ImportPreparationApiMixin:
 
         return {
             "skill_count": len(skill_roots),
+            "skill_roots": {name: "/".join(path[1:]) for name, path in skill_roots.items()},
             "file_count": file_count,
             "total_bytes": total_size,
         }
